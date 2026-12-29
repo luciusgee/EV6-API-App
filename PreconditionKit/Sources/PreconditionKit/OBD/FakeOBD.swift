@@ -29,6 +29,43 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         /// Modules that answer.
         public var modules: Set<UInt16> = [0x7E4, 0x7E2, 0x7E3, 0x7E5, 0x7A0, 0x770, 0x7B3, 0x7C6, 0x7D1, 0x7D2, 0x7D4, 0x7D0, 0x7C4, 0x780]
 
+        /// The 12 V side.
+        public var aux = Aux()
+        /// READY: the high-voltage relay closed and the ignition on.
+        public var ready = true
+        /// Plugged in and charging: the relay closed with the ignition off.
+        public var pluggedIn = false
+        /// The request the ICCU answers for its 12 V data; nil when it knows neither.
+        public var iccuDID: UInt16? = 0xE011
+        /// Codes for OBD-II modes 03 (stored), 07 (pending) and 0A (permanent). Clearing leaves mode 0A.
+        public var storedCodes: [TroubleCode] = []
+        public var pendingCodes: [TroubleCode] = []
+        public var permanentCodes: [TroubleCode] = []
+        /// The Start button is pressed at this time: asleep before it, a dip as the car wakes, then READY.
+        public var startsAt: Date?
+
+        public init() {}
+    }
+
+    /// What the 12 V system reads.
+    public struct Aux: Sendable, Equatable {
+        public var ldcTempC: Double = 20
+        public var ldcVolts: Double = 14.79
+        public var ldcAmps: Double = 10.56
+        public var ldcInputVolts: Double = 712
+        public var batteryAmps: Double = 2.88
+        public var socPercent: Double = 81
+        public var batteryVolts: Double = 14.7
+        public var batteryTempC: Double = 10
+        /// Voltage lost each minute, from `drainsFrom`.
+        public var dropPerMinute: Double = 0
+        public var drainsFrom: Date?
+        /// "ATRV" with the car off, and how far it dips as the car starts.
+        public var restingVolts: Double = 12.6
+        public var startDip: Double = 1.2
+        /// Some clones answer ATRV with "?".
+        public var readsPortVoltage = true
+
         public init() {}
     }
 
@@ -73,6 +110,36 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         }
     }
 
+    /// Seconds from the Start press to READY in the simulated start.
+    public static let startTime: Double = 2.5
+
+    private func isAsleep(_ car: Car) -> Bool {
+        guard let startsAt = car.startsAt else { return car.asleep }
+        return now() < startsAt.addingTimeInterval(0.4)
+    }
+
+    private func isReady(_ car: Car) -> Bool {
+        guard let startsAt = car.startsAt else { return car.ready && !car.asleep }
+        return now() >= startsAt.addingTimeInterval(Self.startTime)
+    }
+
+    private func drained(_ aux: Aux) -> Double {
+        guard let from = aux.drainsFrom else { return 0 }
+        return aux.dropPerMinute * max(0, now().timeIntervalSince(from)) / 60
+    }
+
+    private func portVolts(_ car: Car) -> Double {
+        if let startsAt = car.startsAt {
+            let t = now().timeIntervalSince(startsAt)
+            if t >= Self.startTime { return car.aux.ldcVolts }
+            if t < 0 { return car.aux.restingVolts }
+            // Down as the relays and computers come on, then partly back.
+            return car.aux.restingVolts - car.aux.startDip * (t < 0.8 ? t / 0.8 : max(0.4, 1.6 - t * 0.75))
+        }
+        if car.asleep { return car.aux.restingVolts }
+        return car.aux.batteryVolts - drained(car.aux)
+    }
+
     public var car: Car {
         get { state.current.car }
         set { state.withLock { $0.car = newValue } }
@@ -88,10 +155,15 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
             state.withLock { $0.header = id }
             return "OK\r\r>"
         }
+        if cmd == "ATRV" {
+            let car = car
+            guard car.aux.readsPortVoltage else { return "?\r\r>" }
+            return String(format: "%.1fV\r\r>", portVolts(car))
+        }
         if cmd.hasPrefix("AT") { return "OK\r\r>" }
 
         let s = state.current
-        if s.car.asleep { return "NO DATA\r\r>" }
+        if isAsleep(s.car) { return "NO DATA\r\r>" }
         guard let bytes = try? ISOTP.bytes(cmd), let service = bytes.first else { return "?\r\r>" }
         let headersOn = s.headers && !s.car.headersOff
         if s.header == OBDRequest.broadcast {
@@ -136,15 +208,25 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         case (0x01, 0x1F?): return [0x41, 0x1F, 0x02, 0x58]
         case (0x01, 0x21?): return [0x41, 0x21, 0x00, 0x00]
         case (0x01, 0x31?): return [0x41, 0x31, 0x04, 0xD2]
-        case (0x01, 0x42?): return [0x41, 0x42, 0x38, 0xA4] // 14.5 V
+        case (0x01, 0x42?):
+            let mV = Int(((car.aux.batteryVolts - drained(car.aux)) * 1000).rounded())
+            return [0x41, 0x42, UInt8(mV >> 8), UInt8(mV & 0xFF)]
         case (0x01, 0x46?): return [0x41, 0x46, UInt8(car.outsideC + 40)]
         case (0x01, 0x5B?): return [0x41, 0x5B, UInt8(car.socPercent * 255 / 100)]
-        case (0x03, _): return [0x43, 0x00]
-        case (0x07, _): return [0x47, 0x00]
-        case (0x04, _): return [0x44]
+        case (0x03, _): return [0x43] + Self.obdCodes(car.storedCodes)
+        case (0x07, _): return [0x47] + Self.obdCodes(car.pendingCodes)
+        case (0x0A, _): return [0x4A] + Self.obdCodes(car.permanentCodes)
+        case (0x04, _):
+            state.withLock { $0.car.storedCodes = []; $0.car.pendingCodes = [] }
+            return [0x44]
         case (0x09, 0x02?): return [0x49, 0x02, 0x01] + Array("KNAC381AFN5012345".utf8)
         default: return nil
         }
+    }
+
+    /// A count byte, then two bytes a code.
+    private static func obdCodes(_ codes: [TroubleCode]) -> [UInt8] {
+        [UInt8(codes.count)] + codes.flatMap { $0.raw.prefix(2) }
     }
 
     private func frames(_ message: [UInt8], header: UInt16, headersOn: Bool) -> String {
@@ -209,6 +291,10 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
             d[24] = UInt8(maxIndex + 1)
             d[25] = UInt8((cells[minIndex] * 50).rounded())
             d[26] = UInt8(minIndex + 1)
+            d[29] = UInt8(((car.aux.batteryVolts - drained(car.aux)) * 10).rounded())
+            let ready = isReady(car)
+            d[9] = ready || car.pluggedIn ? 0x01 : 0x00 // high-voltage relay
+            d[50] = ready ? 0x04 : 0x00 // ignition, as the BMS sees it
             put32(&d, 30, 52_340) // Ah × 10
             put32(&d, 34, 49_870)
             put32(&d, 38, 36_512) // kWh × 10
@@ -239,6 +325,21 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
             put32(&d, 0, Int(present))
             for (i, v) in slice.enumerated() { d[4 + i] = UInt8((v / 0.02).rounded()) }
             return d
+        case (ICCU.header, car.iccuDID):
+            let aux = car.aux
+            var d = [UInt8](repeating: 0, count: 27)
+            for (i, b) in ([0xFF, 0xFF, 0xFF, 0xF8, 0x01, 0x01] as [UInt8]).enumerated() { d[i] = b }
+            d[9] = UInt8((aux.ldcTempC + 100).rounded())
+            // Without the converter running, its output sits at the battery's voltage.
+            let ldcVolts = aux.ldcAmps > 0 ? aux.ldcVolts : aux.ldcVolts - drained(aux)
+            put16(&d, 10, Int((ldcVolts * 1000).rounded()))
+            put16(&d, 12, Int((aux.ldcAmps * 100).rounded()))
+            put16(&d, 14, Int((aux.ldcInputVolts * 10).rounded()))
+            put16(&d, 18, Int(((aux.batteryAmps + 327) * 100).rounded()))
+            d[20] = UInt8(aux.socPercent.rounded())
+            put16(&d, 21, Int(((aux.batteryVolts - drained(aux) - 6) * 1000).rounded()))
+            put16(&d, 23, Int(((aux.batteryTempC + 40) * 2).rounded()))
+            return d
         case (EGMPSensors.hvac, 0x0100):
             var d = [UInt8](repeating: 0, count: 32)
             d[5] = UInt8(((car.cabinC + 40) * 2).rounded())
@@ -259,7 +360,7 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
             return d
         case (EGMPSensors.igpm, 0xBC03):
             var d = [UInt8](repeating: 0, count: 8)
-            d[5] = car.drive == .parked ? 0x02 : 0x62
+            d[5] = isReady(car) ? 0x62 : 0x02
             return d
         case (EGMPSensors.igpm, 0xBC04):
             return [UInt8](repeating: 0, count: 8)

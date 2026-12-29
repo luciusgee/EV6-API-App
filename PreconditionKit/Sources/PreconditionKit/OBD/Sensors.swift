@@ -9,6 +9,7 @@ public struct Sensor: Identifiable, Hashable, Sendable {
         case climate = "Climate"
         case body = "Body"
         case tyres = "Tyres"
+        case twelveVolt = "12 V system"
         case standard = "Standard OBD-II"
     }
 
@@ -87,7 +88,16 @@ public enum EGMPSensors {
 
     static func pid(_ p: UInt8) -> OBDRequest { OBDRequest(header: OBDRequest.broadcast, service: 0x01, parameter: [p]) }
 
-    public static let all: [Sensor] = {
+    /// With the ICCU on its usual request. `sensors(iccu:)` for a car that uses the 2025 one.
+    public static let all = sensors(iccu: ICCU.ldc)
+
+    /// The 12 V battery's voltage as the BMS sees it (byte 29 of its main page).
+    static let bms12Volts = Sensor("bms12Volts", "12 V battery (from the BMS)", .twelveVolt, unit: "V", request: bms0101, range: 10...15.5, decimals: 1) { d in
+        Bytes.u8(d, 29).flatMap { (6...18).contains($0 / 10) ? $0 / 10 : nil }
+    }
+
+    /// Every sensor, with the 12 V ones read from `iccu`; nil leaves the ICCU out (a car without it).
+    public static func sensors(iccu: OBDRequest?) -> [Sensor] {
         var s: [Sensor] = [
             // Driving
             Sensor("speed", "Speed", .drive, unit: "km/h", request: hvac0100, range: 0...200) { Bytes.u8($0, 29) },
@@ -156,13 +166,15 @@ public enum EGMPSensors {
         for m in 0..<5 {
             s.append(Sensor("module\(m + 1)", "Module \(m + 1) temp", .battery, unit: "°C", request: bms0101, range: -20...60) { Bytes.s8($0, 16 + m) })
         }
+        if let iccu { s += ICCU.sensors(iccu) }
+        s.append(bms12Volts)
         s += standard
         return s
-    }()
+    }
 
     /// Standard OBD-II mode 01 PIDs E-GMP cars answer.
     public static let standard: [Sensor] = [
-        Sensor("obdVoltage", "12 V (control module)", .standard, unit: "V", request: pid(0x42), range: 10...15.5, decimals: 2) { Bytes.u16($0, 0).map { $0 / 1000 } },
+        Sensor("obdVoltage", "12 V (control module)", .twelveVolt, unit: "V", request: pid(0x42), range: 10...15.5, decimals: 2) { Bytes.u16($0, 0).map { $0 / 1000 } },
         Sensor("obdSpeed", "Speed (OBD-II)", .standard, unit: "km/h", request: pid(0x0D), range: 0...200) { Bytes.u8($0, 0) },
         Sensor("obdAmbient", "Ambient air (OBD-II)", .standard, unit: "°C", request: pid(0x46), range: -40...60) { Bytes.u8($0, 0).map { $0 - 40 } },
         Sensor("obdHybridSoc", "Battery remaining (OBD-II)", .standard, unit: "%", request: pid(0x5B), range: 0...100, decimals: 1) { Bytes.u8($0, 0).map { $0 * 100 / 255 } },
@@ -208,7 +220,7 @@ public enum GenericSensors {
         Sensor("fuel", "Fuel level", .standard, unit: "%", request: pid(0x2F), range: 0...100) { Bytes.u8($0, 0).map { $0 * 100 / 255 } },
         Sensor("fuelRate", "Fuel rate", .standard, unit: "L/h", request: pid(0x5E), range: 0...50, decimals: 1) { Bytes.u16($0, 0).map { $0 / 20 } },
         Sensor("hybridSoc", "Hybrid battery", .battery, unit: "%", request: pid(0x5B), range: 0...100, decimals: 1) { Bytes.u8($0, 0).map { $0 * 100 / 255 } },
-        Sensor("obdVoltage", "12 V (control module)", .standard, unit: "V", request: pid(0x42), range: 10...15.5, decimals: 2) { Bytes.u16($0, 0).map { $0 / 1000 } },
+        Sensor("obdVoltage", "12 V (control module)", .twelveVolt, unit: "V", request: pid(0x42), range: 10...15.5, decimals: 2) { Bytes.u16($0, 0).map { $0 / 1000 } },
         Sensor("obdRunTime", "Time since start", .standard, unit: "s", request: pid(0x1F), range: 0...36_000) { Bytes.u16($0, 0) },
         Sensor("obdDistanceMIL", "Distance with warning light", .standard, unit: "km", request: pid(0x21), range: 0...65_535) { Bytes.u16($0, 0) },
         Sensor("obdDistanceCleared", "Distance since codes cleared", .standard, unit: "km", request: pid(0x31), range: 0...65_535) { Bytes.u16($0, 0) },

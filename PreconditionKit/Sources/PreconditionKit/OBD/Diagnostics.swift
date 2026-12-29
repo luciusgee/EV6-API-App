@@ -19,7 +19,7 @@ public struct ECU: Identifiable, Hashable, Sendable {
         ECU(0x7E4, "Battery management (BMS)"),
         ECU(0x7E2, "Vehicle control unit (VCU)"),
         ECU(0x7E3, "Motor control (MCU)"),
-        ECU(0x7E5, "On-board charger (OBC)"),
+        ECU(0x7E5, "ICCU / on-board charger"),
         ECU(0x7E6, "Charging control"),
         ECU(0x7E0, "Powertrain"),
         ECU(0x7E1, "Front motor control"),

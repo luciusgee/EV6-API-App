@@ -55,7 +55,7 @@ final class ScannerTests: XCTestCase {
         XCTAssertEqual(values["outside"], 8)
         XCTAssertEqual(values["odometer"], 18_234)
         XCTAssertEqual(values["gear"].map(EGMPSensors.gearName), "P")
-        XCTAssertEqual(values["obdVoltage"], 14.5)
+        XCTAssertEqual(values["obdVoltage"], 14.7)
         XCTAssertEqual(values["psiFL"], 36.4)
         // Max and min come in 20 mV steps.
         XCTAssertEqual(values["cellSpread"] ?? 0, 20, accuracy: 0.1)

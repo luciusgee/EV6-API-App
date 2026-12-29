@@ -168,8 +168,8 @@ final class TwelveVoltMonitor {
             }
         }
         guard !values.isEmpty || port != nil else { return judge() }
-        let state = CarPower(values: values)
-        if state != .unknown { lastSeen = (Date(), state) }
+        let seen = CarPower(values: values)
+        if seen != .unknown { lastSeen = (Date(), seen) }
         if let port {
             calibration.observe(port)
             learn(port)

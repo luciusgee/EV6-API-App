@@ -106,6 +106,13 @@ struct TwelveVoltView: View {
                 if !obd.adapterConnected {
                     NotConnectedHint()
                 }
+                if obd.demo != nil {
+                    HStack {
+                        Text("Demo car").font(.subheadline).foregroundStyle(.secondary)
+                        Spacer()
+                        DemoScenarioPicker().labelsHidden()
+                    }
+                }
                 if let analysis = monitor.analysis {
                     TwelveVoltVerdictCard(analysis: analysis)
                     if monitor.latest?.power.isOff == true { restQuestion }

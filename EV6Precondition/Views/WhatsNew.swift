@@ -23,6 +23,14 @@ enum WhatsNew {
     }
 
     static let releases: [Release] = [
+        Release(number: 4, title: "The 12 V battery, explained", items: [
+            Item("minus.plus.batteryblock.fill", "Is it charging?", "A new 12 V card and screen show whether the car is charging its 12 V battery, how the battery looks, the numbers behind the verdict and what couldn't be checked."),
+            Item("powerplug", "Works when the car won't start", "The adapter's own voltage reading shows even with the car asleep, and a guided start-up test records how far the voltage drops."),
+            Item("doc.richtext", "Evidence to show a dealer", "Each visit is kept in a history, and shares as a PDF with the readings, codes and mileage. Your VIN is masked unless you include it."),
+            Item("number", "Raw data", "Every reply byte by byte, searchable by module, identifier, name, value or hex, with JSON and CSV export (More › Raw data)."),
+            Item("exclamationmark.triangle", "Better trouble codes", "Permanent codes, clear active or stored labels, a 12 V and charging quick scan, a code list to save before clearing, and gentler scans of the brakes and steering."),
+            Item("magnifyingglass", "Search all sensors", "By group, module or identifier as well as name: try 12 V system or 7E5."),
+        ]),
         Release(number: 3, title: "Sharper and steadier", items: [
             Item("flag.checkered", "Lap timer, armed on the line", "Stop on your line and tap Arm: it's set as you drive off, the first lap counts from there, and every lap is saved as you go."),
             Item("stopwatch", "Truer run times", "Each speed reading is timed when it arrived, standing starts ignore a creep to the line, and a dropped connection ends the attempt instead of leaving the clock running."),

@@ -58,6 +58,8 @@ CHARGING (E-GMP cars)
 
 DIAGNOSTICS
 • Read and clear trouble codes from every module, with explanations
+• 12 V battery check: is the car charging it, how it looks, a start-up test, and a PDF to show a dealer. Shows the voltage even when the car won't start
+• Raw data browser: every reply byte by byte, with search and export
 • Live data and graphs for every sensor, data recording to CSV (Pro), module identifiers and VIN, trip computer
 
 CARS
@@ -70,7 +72,7 @@ PRIVATE
 No account, no tracking, no adverts. Everything stays on your iPhone.
 
 FREE AND PRO
-Free: live data, trouble codes, battery check, performance timing, live charge recording. Pro, a one-off in-app purchase: battery PDF report, lap timer, charge history, data recording.
+Free: live data, trouble codes, battery check, 12 V check, raw data, performance timing, live charge recording. Pro, a one-off in-app purchase: battery PDF report, lap timer, charge history, data recording.
 
 Performance timing is for closed roads and tracks only. Readings are estimates from the car's OBD data, not a manufacturer's diagnosis. Not affiliated with Kia, Hyundai, Genesis or any car maker.
 

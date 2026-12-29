@@ -80,14 +80,14 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         case brakeTest(since: Date)
     }
 
-    private let state: Locked<(car: Car, header: UInt16, headers: Bool)>
+    private let state: Locked<(car: Car, header: UInt16, headers: Bool, echo: Bool)>
     /// Every command received, for tests.
     public var commands: [String] { log.current }
     private let log = Locked<[String]>([])
     private let now: @Sendable () -> Date
 
     public init(car: Car = Car(), now: @escaping @Sendable () -> Date = { Date() }) {
-        state = Locked((car, 0x7DF, true))
+        state = Locked((car, 0x7DF, true, false))
         self.now = now
     }
 
@@ -146,10 +146,26 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         set { state.withLock { $0.car = newValue } }
     }
 
+    /// The adapter's supply dipped and it started again, forgetting how it was set up.
+    public func restart() {
+        state.withLock {
+            $0.header = 0x7DF
+            $0.headers = false
+            $0.echo = true
+        }
+    }
+
     public func exchange(_ command: String) async throws -> String {
+        let reply = try await answer(command)
+        return state.current.echo ? command + "\r" + reply : reply
+    }
+
+    private func answer(_ command: String) async throws -> String {
         log.withLock { $0.append(command) }
         let cmd = command.uppercased().replacingOccurrences(of: " ", with: "")
         if cmd == "ATZ" { return "\r\rELM327 v1.5\r\r>" }
+        if cmd == "ATI" { return "ELM327 v1.5\r\r>" }
+        if cmd == "ATE0" { state.withLock { $0.echo = false }; return "OK\r\r>" }
         if cmd == "ATH1" { state.withLock { $0.headers = true }; return "OK\r\r>" }
         if cmd == "ATH0" { state.withLock { $0.headers = false }; return "OK\r\r>" }
         if cmd.hasPrefix("ATSH"), let id = UInt16(cmd.dropFirst(4), radix: 16) {

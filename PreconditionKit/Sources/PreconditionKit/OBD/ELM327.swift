@@ -83,8 +83,36 @@ public actor ELM327 {
     /// 29-bit CAN ids: 18DB33F1 asks every ECU, ECUs answer on 18DAF1xx.
     public var uses29BitIDs: Bool { ["7", "9", "A"].contains(protocolNumber) }
 
-    public init(transport: OBDTransport) {
+    private let pause: @Sendable (Double) async -> Void
+    /// A command timed out: its reply may still come, and would answer the next one.
+    private var owedReply = false
+
+    public init(transport: OBDTransport, pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }) {
         self.transport = transport
+        self.pause = pause
+    }
+
+    /// Every command goes through here. After a timeout it lets a late reply arrive and be dropped, then
+    /// checks that the adapter is answering what it's asked.
+    private func talk(_ command: String) async throws -> String {
+        if owedReply {
+            for _ in 0..<3 {
+                await pause(0.3)
+                let reply = try await transport.exchange("ATI")
+                if Self.lines(reply).contains(where: { $0.uppercased().contains("ELM") || $0.uppercased().contains("OBD") }) {
+                    owedReply = false
+                    break
+                }
+            }
+            // An adapter with an odd name for itself: the pauses will have done it.
+            owedReply = false
+        }
+        do {
+            return try await transport.exchange(command)
+        } catch OBDError.timeout {
+            owedReply = true
+            throw OBDError.timeout
+        }
     }
 
     public static let setup = ["ATZ", "ATE0", "ATL0", "ATS1", "ATH1", "ATSP6", "ATAT1", "ATCAF1"]
@@ -108,13 +136,30 @@ public actor ELM327 {
         initialised = false
         protocolNumber = "6"
         for command in Self.setup {
-            let reply = try await transport.exchange(command)
+            let reply = try await talk(command)
             if command == "ATZ" {
                 adapterVersion = Self.lines(reply).first { $0.uppercased().contains("ELM") || $0.uppercased().contains("V") }
             } else if Self.lines(reply).contains("?") {
                 throw OBDError.unexpected("\(command) → ?")
             }
         }
+        initialised = true
+    }
+
+    /// Sets the adapter up again on the bus already in use. An adapter that has restarted itself (its supply
+    /// dips as the car wakes) goes back to echoing, without headers, so no module's reply makes sense while
+    /// ATRV still works. Asks the car nothing.
+    public func reinitialise() async throws {
+        await acquire()
+        defer { release() }
+        let number = protocolNumber
+        currentHeader = nil
+        initialised = false
+        for command in Self.setup {
+            let reply = try await talk(command == "ATSP6" ? "ATSP\(number)" : command)
+            if command != "ATZ", Self.lines(reply).contains("?") { throw OBDError.unexpected("\(command) → ?") }
+        }
+        if !isCAN { _ = try await talk("ATH0") } else if uses29BitIDs { _ = try await talk("ATCP18") }
         initialised = true
     }
 
@@ -145,24 +190,24 @@ public actor ELM327 {
     private func runProtocolSearch() async throws -> String {
         // Defaults first (ATD), so the search goes out on the standard OBD-II request headers.
         for command in ["ATD", "ATE0", "ATL0", "ATS1", "ATH1", "ATAT1", "ATCAF1", "ATSP0"] {
-            let reply = try await transport.exchange(command)
+            let reply = try await talk(command)
             if command == "ATSP0", Self.lines(reply).contains("?") { throw OBDError.unexpected("ATSP0 → ?") }
         }
         do {
-            _ = try ISOTP.checkedLines(try await transport.exchange("0100"))
+            _ = try ISOTP.checkedLines(try await talk("0100"))
         } catch let error as OBDError where error != .notConnected {
             throw OBDError.unsupportedProtocol
         }
-        let reply = try await transport.exchange("ATDPN")
+        let reply = try await talk("ATDPN")
         if let line = Self.lines(reply).first(where: { $0.count <= 2 && $0.uppercased() != "OK" }) {
             let number = line.uppercased().hasPrefix("A") && line.count == 2 ? String(line.uppercased().dropFirst()) : line.uppercased()
             if "123456789ABC".contains(number), number.count == 1 { protocolNumber = number }
         }
         if !isCAN {
             // J1850 and K-line frames have no ISO-TP layer: read them as plain data lines.
-            _ = try await transport.exchange("ATH0")
+            _ = try await talk("ATH0")
         } else if uses29BitIDs {
-            _ = try await transport.exchange("ATCP18")
+            _ = try await talk("ATCP18")
         }
         return protocolNumber
     }
@@ -181,7 +226,7 @@ public actor ELM327 {
         } else {
             command = String(format: "ATSH%03X", header)
         }
-        let reply = try await transport.exchange(command)
+        let reply = try await talk(command)
         guard Self.lines(reply).contains(where: { $0.uppercased() == "OK" }) else {
             throw OBDError.unexpected("ATSH → \(reply.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
@@ -193,7 +238,7 @@ public actor ELM327 {
         await acquire()
         defer { release() }
         try await setHeader(request.header)
-        let reply = try await transport.exchange(request.command)
+        let reply = try await talk(request.command)
         if !isCAN { return try ISOTP.plainMessage(from: reply) }
         return try ISOTP.message(from: reply, responseHeader: request.responseHeader)
     }
@@ -205,7 +250,7 @@ public actor ELM327 {
         await acquire()
         defer { release() }
         try await setHeader(request.header)
-        let reply = try await transport.exchange(request.command)
+        let reply = try await talk(request.command)
         if !isCAN { return [request.header: try ISOTP.plainMessage(from: reply)] }
         return try ISOTP.messagesByECU(from: reply, responseHeader: request.responseHeader)
     }
@@ -242,7 +287,7 @@ public actor ELM327 {
     public func readVoltage() async throws -> PortVoltage {
         await acquire()
         defer { release() }
-        return Self.voltage(from: try await transport.exchange("ATRV"))
+        return Self.voltage(from: try await talk("ATRV"))
     }
 
     public enum PortVoltage: Equatable, Sendable {

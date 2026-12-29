@@ -155,3 +155,45 @@ final class ChargeStore {
         }
     }
 }
+
+/// The 12 V battery at each visit, every car, oldest first.
+@MainActor
+@Observable
+final class TwelveVoltStore {
+    static let shared = TwelveVoltStore()
+
+    private(set) var snapshots: [TwelveVoltSnapshot] = []
+    private let store: JSONFileStore<LossyArray<TwelveVoltSnapshot>>
+
+    init() {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        store = JSONFileStore(url: support.appendingPathComponent("EV6Precondition/twelve-volt.json"), default: LossyArray([]),
+                              merge: { LossyArray.mergingByID(file: $0, mine: $1) })
+    }
+
+    func load() async {
+        snapshots = await store.load().elements
+    }
+
+    func history(car: String) -> [TwelveVoltSnapshot] { snapshots.filter { $0.car == car } }
+
+    /// Replaces this visit's snapshot, or adds it.
+    func upsert(_ snapshot: TwelveVoltSnapshot) {
+        snapshots = TwelveVoltSnapshot.adding(snapshot, to: snapshots)
+        save()
+    }
+
+    func delete(_ ids: Set<UUID>) {
+        snapshots.removeAll { ids.contains($0.id) }
+        save()
+    }
+
+    /// Saves, then picks up any snapshots a merge with a file that was unreadable at launch brought in.
+    private func save() {
+        let value = LossyArray(snapshots)
+        Task {
+            let saved = await store.save(value)
+            snapshots = RunStore.adding(saved.elements, sent: value.elements, to: snapshots)
+        }
+    }
+}

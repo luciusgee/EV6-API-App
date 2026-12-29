@@ -101,6 +101,12 @@ public struct VIN: Equatable, Sendable {
     public var make: String?
     public var year: Int?
 
+    /// "KNA••••••••••2345": enough to recognise the car, not to look it up.
+    public static func masked(_ text: String) -> String {
+        guard text.count > 7 else { return String(repeating: "•", count: text.count) }
+        return text.prefix(3) + String(repeating: "•", count: text.count - 7) + text.suffix(4)
+    }
+
     /// World manufacturer identifiers (the first three characters).
     static let makers: [String: String] = [
         "KNA": "Kia", "KNC": "Kia", "KND": "Kia", "KNE": "Kia", "U5Y": "Kia", "U6Y": "Kia", "5XX": "Kia", "5XY": "Kia",

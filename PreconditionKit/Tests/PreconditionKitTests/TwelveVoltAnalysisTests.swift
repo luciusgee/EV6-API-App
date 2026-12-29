@@ -272,6 +272,24 @@ final class TwelveVoltAnalysisTests: XCTestCase {
         XCTAssertEqual(test.lowestVolts, 11.5)
     }
 
+    func testHistoryIsCappedPerCar() {
+        var list = [TwelveVoltSnapshot(date: t0, car: "other", sample: TwelveVoltSample(at: t0, power: .asleep, portVolts: 12.5), rested: nil, verdict: .restingNormal)]
+        for i in 0..<(TwelveVoltSnapshot.limitPerCar + 5) {
+            list = TwelveVoltSnapshot.adding(visit(Double(200 - i), .asleep, 12.5, .restingNormal), to: list)
+        }
+        XCTAssertEqual(list.filter { $0.car == "x" }.count, TwelveVoltSnapshot.limitPerCar)
+        XCTAssertEqual(list.filter { $0.car == "other" }.count, 1)
+        XCTAssertEqual(list.first?.date, t0.addingTimeInterval(-195 * 86400))
+        var last = list.last!
+        last.verdict = .low
+        XCTAssertEqual(TwelveVoltSnapshot.adding(last, to: list).count, list.count, "the same visit is updated")
+    }
+
+    func testMaskedVIN() {
+        XCTAssertEqual(VIN.masked("KNAC381AFN5012345"), "KNA••••••••••2345")
+        XCTAssertEqual(VIN.masked("SHORT"), "•••••")
+    }
+
     func testSnapshotRoundTrips() throws {
         let s = TwelveVoltSnapshot(date: t0, car: "VIN", sample: TwelveVoltSample(at: t0, power: .ready, iccu: reading(), portVolts: 14.4), rested: false, verdict: .chargingNormally, odometerKm: 168_878)
         XCTAssertEqual(try JSONDecoder().decode(TwelveVoltSnapshot.self, from: JSONEncoder().encode(s)), s)

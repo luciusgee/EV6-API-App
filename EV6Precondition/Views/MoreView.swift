@@ -24,6 +24,7 @@ struct MoreView: View {
                 }
 
                 Section("Tools") {
+                    NavigationLink { TwelveVoltView() } label: { Label("12 V battery", systemImage: "minus.plus.batteryblock") }
                     if prefs.platform == .egmp {
                         NavigationLink { ChargingView() } label: { Label("Charging", systemImage: "bolt.car") }
                     }

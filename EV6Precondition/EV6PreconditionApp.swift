@@ -18,6 +18,7 @@ struct EV6PreconditionApp: App {
                 .environment(services.runs)
                 .environment(services.charges)
                 .environment(services.store)
+                .environment(services.twelveVolt)
                 .task { await services.prepare() }
                 .preferredColorScheme(.dark)
         }

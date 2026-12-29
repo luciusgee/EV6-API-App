@@ -16,14 +16,18 @@ final class AppServices {
     let runs = RunStore.shared
     let charges = ChargeStore.shared
     let store = Store.shared
+    let twelveVolt: TwelveVoltMonitor
 
-    private init() {}
+    private init() {
+        twelveVolt = TwelveVoltMonitor(obd: obd)
+    }
 
     func prepare() async {
         LegacyCleanup.run()
         await battery.load()
         await runs.load()
         await charges.load()
+        await TwelveVoltStore.shared.load()
         // A charge left unfinished last time: saved to the history now if it's over 3 h old
         // (OBDService.chargeGap), else kept waiting and carried on once the car answers.
         obd.recoverCharge(resume: false)

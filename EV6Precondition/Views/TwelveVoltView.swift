@@ -1,0 +1,527 @@
+import Charts
+import PreconditionKit
+import SwiftUI
+
+extension TwelveVoltAnalysis.Verdict {
+    var color: Color {
+        switch self {
+        case .chargingNormally, .toppedUp, .restingNormal: return .green
+        case .low, .suspect: return .orange
+        case .notCharging, .flat: return .red
+        case .cantTell: return .gray
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .chargingNormally: return "bolt.circle.fill"
+        case .toppedUp: return "pause.circle.fill"
+        case .restingNormal: return "checkmark.circle.fill"
+        case .low, .suspect: return "exclamationmark.triangle.fill"
+        case .notCharging, .flat: return "exclamationmark.octagon.fill"
+        case .cantTell: return "questionmark.circle.fill"
+        }
+    }
+
+    /// For the history list.
+    var short: String {
+        switch self {
+        case .chargingNormally: return "Charging"
+        case .toppedUp: return "Topped up"
+        case .restingNormal: return "Normal"
+        case .low: return "Low"
+        case .suspect: return "Suspect"
+        case .notCharging: return "Not charging"
+        case .flat: return "Flat"
+        case .cantTell: return "Not judged"
+        }
+    }
+}
+
+private func volts(_ v: Double?) -> String { v.map { String(format: "%.1f V", $0) } ?? "–" }
+private func amps(_ v: Double?, signed: Bool = false) -> String { v.map { String(format: signed ? "%+.1f A" : "%.1f A", $0) } ?? "–" }
+
+// MARK: - Card
+
+/// The 12 V battery at a glance, on the Car tab.
+struct TwelveVoltCard: View {
+    @Environment(OBDService.self) private var obd
+    @Environment(TwelveVoltMonitor.self) private var monitor
+
+    var body: some View {
+        NavigationLink {
+            TwelveVoltView()
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "minus.plus.batteryblock.fill")
+                    .font(.title2)
+                    .foregroundStyle(monitor.analysis?.verdict.color ?? .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(headline).font(.headline).monospacedDigit()
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .liveSensors(TwelveVoltSample.sensorIDs.filter { obd.sensor($0) != nil }, screen: "twelve-volt-card")
+        .onAppear { monitor.want("card", every: 5) }
+        .onDisappear { monitor.release("card") }
+    }
+
+    private var headline: String {
+        guard let sample = monitor.latest, let v = sample.volts else { return "12 V battery" }
+        var parts = [String(format: "12 V: %.1f V", v)]
+        if let soc = sample.iccu?.batterySocPercent { parts.append(String(format: "%.0f%%", soc)) }
+        if let a = sample.iccu?.batteryAmps { parts.append(a > 0.5 ? "charging" : a < -0.5 ? "draining" : "steady") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var detail: String {
+        if monitor.latest != nil, let analysis = monitor.analysis { return analysis.title }
+        if let last = monitor.history.last, obd.demo == nil {
+            return "Last read \(volts(last.volts)), \(DisplayText.age(of: last.date, now: Date()))"
+        }
+        return obd.adapterConnected ? "Reading…" : "Connect the adapter to check it, even if the car won't start"
+    }
+}
+
+// MARK: - Screen
+
+/// Is the car charging its 12 V battery, how does the battery look, and what can be shown to a dealer.
+struct TwelveVoltView: View {
+    @Environment(OBDService.self) private var obd
+    @Environment(TwelveVoltMonitor.self) private var monitor
+    @State private var sharing = false
+    @State private var showingAdapters = false
+    @State private var confirmDelete = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                if !obd.adapterConnected {
+                    NotConnectedHint()
+                }
+                if let analysis = monitor.analysis {
+                    TwelveVoltVerdictCard(analysis: analysis)
+                    if monitor.latest?.power.isOff == true { restQuestion }
+                }
+                if obd.adapterConnected {
+                    Card("Now") { TwelveVoltFigures(sample: monitor.latest, iccu: obd.iccu, portUnsupported: monitor.portUnsupported) }
+                }
+                if let reading = monitor.latest?.iccu {
+                    Card("Where the power goes") { TwelveVoltFlow(reading: reading) }
+                }
+                if monitor.samples.count > 2 {
+                    Card("Voltage and current") { TwelveVoltTrend(samples: monitor.samples) }
+                }
+                Card("Start-up test") { StartUpTestSection() }
+                if !monitor.history.isEmpty {
+                    Card("History") {
+                        TwelveVoltHistory(history: monitor.history)
+                        if obd.demo == nil {
+                            Button("Delete this car's history", role: .destructive) { confirmDelete = true }
+                                .font(.footnote)
+                        }
+                    }
+                }
+                Card("Related trouble codes") { codes }
+                Text("\(TwelveVoltAnalysis.loadTestNote)\n\nUnplug the adapter when you park: some draw power from the 12 V battery or stop the car going to sleep.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4)
+            }
+            .padding(16)
+        }
+        .background(Color.black)
+        .navigationTitle("12 V battery")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                ConnectionButton(showingAdapters: $showingAdapters)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { sharing = true } label: { Label("Share report", systemImage: "square.and.arrow.up") }
+                    .disabled(monitor.analysis == nil && monitor.history.isEmpty)
+            }
+        }
+        .liveSensors((TwelveVoltSample.sensorIDs + ["odometer"]).filter { obd.sensor($0) != nil }, screen: "twelve-volt")
+        .onAppear {
+            monitor.want("screen", every: 1)
+            ScreenAwake.hold("twelve-volt")
+        }
+        .onDisappear {
+            monitor.release("screen")
+            ScreenAwake.release("twelve-volt")
+        }
+        .sheet(isPresented: $sharing) { TwelveVoltReportSheet() }
+        .sheet(isPresented: $showingAdapters) { AdapterPicker(link: obd.link) }
+        .confirmationDialog("Delete this car's 12 V history?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { TwelveVoltStore.shared.delete(Set(monitor.history.map(\.id))) }
+        }
+    }
+
+    private var restQuestion: some View {
+        @Bindable var monitor = monitor
+        return Card("How long has the car been off?") {
+            Picker("Off for", selection: $monitor.rest) {
+                ForEach(TwelveVoltMonitor.Rest.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Text("The voltage only means much once the car has been off and asleep for a few hours. Unlocking or opening it wakes it up.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var codes: some View {
+        if let list = monitor.codes {
+            let related = list.filter(\.concernsTwelveVolt)
+            if related.isEmpty {
+                Text("None in the ICCU, battery and vehicle control modules.").font(.subheadline)
+            }
+            ForEach(related) { code in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(code.displayCode).font(.body.monospaced().weight(.semibold))
+                    Text(code.meaning ?? "Meaning unknown: ask a dealer to look it up").font(.subheadline)
+                    Text(code.stateText.capitalizingFirst).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Text("Reads the ICCU, battery and vehicle control modules only. Nothing is changed or cleared.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        if let error = monitor.codesError {
+            Text(error).font(.footnote).foregroundStyle(.orange)
+        }
+        Button {
+            Task { await monitor.readCodes() }
+        } label: {
+            HStack {
+                Text(monitor.codes == nil ? "Read codes" : "Read again")
+                if monitor.readingCodes { ProgressView().controlSize(.small) }
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(obd.carState != .connected || monitor.readingCodes)
+    }
+}
+
+// MARK: - Pieces, shared with the PDF
+
+struct TwelveVoltVerdictCard: View {
+    let analysis: TwelveVoltAnalysis
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: analysis.verdict.symbol).font(.title).foregroundStyle(analysis.verdict.color)
+                Text(analysis.title).font(.title3.weight(.bold))
+            }
+            .accessibilityElement(children: .combine)
+            Text(analysis.summary).font(.subheadline)
+            lines("Why", analysis.reasons)
+            lines("What to do", analysis.nextSteps)
+            lines("Not checked", analysis.notChecked)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(analysis.verdict.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func lines(_ title: String, _ items: [String]) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(items, id: \.self) { Text("• " + $0).font(.subheadline) }
+            }
+        }
+    }
+}
+
+struct TwelveVoltFigures: View {
+    let sample: TwelveVoltSample?
+    var iccu: ICCU.Availability?
+    var portUnsupported = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            row("Car", sample?.power.words ?? "–")
+            header("From the car")
+            if iccu == .unsupported {
+                note("ICCU 12 V data: not available on this car.")
+            } else if let r = sample?.iccu {
+                row("12 V battery", volts(r.batteryVolts))
+                row("Battery current (+ charging)", amps(r.batteryAmps, signed: true))
+                row("Battery charge", r.batterySocPercent.map { String(format: "%.0f%%", $0) } ?? "–")
+                row("Battery temperature", r.batteryTempC.map { String(format: "%.0f °C", $0) } ?? "–")
+                row("ICCU output", "\(volts(r.ldcVolts)), \(amps(r.ldcAmps))")
+                row("ICCU temperature", r.ldcTempC.map { String(format: "%.0f °C", $0) } ?? "–")
+                row("Car's 12 V load", amps(r.carLoadAmps))
+            } else {
+                note("The ICCU isn't answering. That's normal with the car off: it sleeps.")
+            }
+            row("12 V battery (from the BMS)", volts(sample?.bmsVolts))
+            header("From the adapter")
+            if portUnsupported {
+                note("This adapter can't measure the voltage at the OBD port.")
+            } else {
+                row("At the OBD port", volts(sample?.portVolts))
+            }
+        }
+    }
+
+    private func header(_ text: String) -> some View {
+        Text(text).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 4)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.subheadline).foregroundStyle(.secondary)
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).monospacedDigit()
+        }
+        .font(.subheadline)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Main battery, ICCU, then the 12 V battery and the car.
+struct TwelveVoltFlow: View {
+    let reading: ICCU.Reading
+
+    private var running: Bool { (reading.ldcAmps ?? 0) >= TwelveVoltLimits.idleAmps }
+    private var battery: Double { reading.batteryAmps ?? 0 }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            node("Main battery", "bolt.batteryblock.fill", volts(reading.ldcInputVolts))
+            arrow("arrow.right", on: running)
+            node("ICCU", "arrow.triangle.2.circlepath", amps(reading.ldcAmps))
+            VStack(spacing: 26) {
+                arrow(battery < -0.5 ? "arrow.left" : "arrow.right", on: abs(battery) > 0.5, color: battery < -0.5 ? .orange : .green)
+                arrow("arrow.right", on: (reading.carLoadAmps ?? 0) > 0.5)
+            }
+            VStack(spacing: 14) {
+                node("12 V battery", "minus.plus.batteryblock.fill", amps(reading.batteryAmps, signed: true))
+                node("Car", "car.fill", amps(reading.carLoadAmps))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement()
+        .accessibilityLabel("ICCU putting out \(amps(reading.ldcAmps)), 12 V battery \(battery < -0.5 ? "draining" : "charging") at \(amps(abs(battery))), car using \(amps(reading.carLoadAmps))")
+    }
+
+    private func node(_ title: String, _ icon: String, _ value: String) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: icon).font(.title3)
+            Text(title).font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(value).font(.caption.weight(.semibold)).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func arrow(_ name: String, on: Bool, color: Color = .green) -> some View {
+        Image(systemName: name).foregroundStyle(on ? color : Color.gray.opacity(0.4))
+    }
+}
+
+struct TwelveVoltTrend: View {
+    let samples: [TwelveVoltSample]
+
+    private struct Point: Identifiable {
+        let id: Int
+        let at: Date
+        let value: Double
+        let series: String
+    }
+
+    /// At most about 300 points a line.
+    private func points(_ series: String, _ value: (TwelveVoltSample) -> Double?) -> [Point] {
+        let step = max(1, samples.count / 300)
+        return samples.enumerated().compactMap { i, s in
+            guard i % step == 0 || i == samples.count - 1, let v = value(s) else { return nil }
+            return Point(id: i, at: s.at, value: v, series: series)
+        }
+    }
+
+    var body: some View {
+        let battery = points("Battery") { $0.iccu?.batteryVolts ?? $0.bmsVolts }
+        let port = points("OBD port") { $0.portVolts }
+        let current = points("Current") { $0.iccu?.batteryAmps }
+        VStack(alignment: .leading, spacing: 12) {
+            Chart {
+                ForEach(battery) { line($0) }
+                ForEach(port) { line($0) }
+            }
+            .chartForegroundStyleScale(["Battery": Color.green, "OBD port": Color.cyan])
+            .chartYScale(domain: .automatic(includesZero: false))
+            .chartYAxisLabel("V")
+            .frame(height: 150)
+            if current.count > 2 {
+                Chart {
+                    RuleMark(y: .value("Zero", 0)).foregroundStyle(Color.primary.opacity(0.3))
+                    ForEach(current) { p in
+                        LineMark(x: .value("Time", p.at), y: .value("A", p.value)).foregroundStyle(.orange)
+                    }
+                }
+                .chartYAxisLabel("A into the battery")
+                .frame(height: 110)
+            }
+        }
+    }
+
+    private func line(_ p: Point) -> some ChartContent {
+        LineMark(x: .value("Time", p.at), y: .value("Volts", p.value), series: .value("Source", p.series))
+            .foregroundStyle(by: .value("Source", p.series))
+    }
+}
+
+struct TwelveVoltHistory: View {
+    let history: [TwelveVoltSnapshot]
+    var rows = 8
+
+    private var off: [TwelveVoltSnapshot] { history.filter { $0.power.isOff && $0.volts != nil } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if off.count >= 2 {
+                Chart(off) { s in
+                    LineMark(x: .value("Date", s.date), y: .value("Volts", s.volts ?? 0))
+                        .foregroundStyle(Color.gray.opacity(0.5))
+                    PointMark(x: .value("Date", s.date), y: .value("Volts", s.volts ?? 0))
+                        .foregroundStyle(s.isLowAtRest ? Color.orange : Color.green)
+                }
+                .chartYScale(domain: .automatic(includesZero: false))
+                .chartYAxisLabel("V with the car off")
+                .frame(height: 120)
+            }
+            ForEach(history.suffix(rows).reversed()) { s in
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(s.date.formatted(date: .abbreviated, time: .shortened)).font(.subheadline)
+                        Text(detail(s)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(volts(s.volts)).font(.subheadline.weight(.semibold)).monospacedDigit()
+                        Text(s.verdict.short).font(.caption).foregroundStyle(s.verdict.color)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func detail(_ s: TwelveVoltSnapshot) -> String {
+        var parts = [s.power.words]
+        if s.power.isOff { parts.append(s.rested == true ? "rested" : "not known to be rested") }
+        if let a = s.batteryAmps { parts.append(amps(a, signed: true)) }
+        if let soc = s.socPercent { parts.append(String(format: "%.0f%%", soc)) }
+        if let low = s.startLowestVolts { parts.append(String(format: "start-up low %.1f V", low)) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Start-up test
+
+private struct StartUpTestSection: View {
+    @Environment(OBDService.self) private var obd
+    @Environment(TwelveVoltMonitor.self) private var monitor
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let test = monitor.startTest {
+                Text(instruction(test)).font(.subheadline.weight(.semibold))
+                if test.points.count > 2 { StartUpChart(test: test) }
+                StartUpFigures(test: test)
+                if monitor.startTestRunning {
+                    if test.phase == .waiting, obd.demo != nil {
+                        Button("Press Start (demo car)") { monitor.pressDemoStart() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .foregroundStyle(Color.black)
+                    }
+                    Button("Stop the test", role: .cancel) { monitor.cancelStartTest() }.buttonStyle(.bordered)
+                } else {
+                    Button("Done") { monitor.cancelStartTest() }.buttonStyle(.bordered)
+                }
+            } else {
+                Text("Watches the 12 V battery as the car starts. Connect with the car off, begin the test, then press the brake and Start when asked. Stay in Park.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Begin") { monitor.beginStartTest() }
+                    .buttonStyle(.bordered)
+                    .disabled(!monitor.canTestStart)
+                if !monitor.canTestStart {
+                    Text(monitor.portUnsupported ? "This adapter can't measure the voltage." : "Needs the adapter connected and the car off.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(StartUpTest.samplingNote + " One start is enough: don't repeat it on a weak battery.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func instruction(_ test: StartUpTest) -> String {
+        switch test.phase {
+        case .resting: return "Measuring the resting voltage. Leave the car alone."
+        case .tooWeak(let v): return String(format: "%.1f V is too low to test. Charge the battery first rather than trying to start it repeatedly.", v)
+        case .waiting: return "Now press the brake and Start."
+        case .starting: return "Starting… waiting for READY."
+        case .settling: return "READY. Watching the voltage for a minute."
+        case .finished: return test.settledVolts == nil ? "READY didn't show within two minutes." : "Finished."
+        }
+    }
+}
+
+struct StartUpChart: View {
+    let test: StartUpTest
+
+    var body: some View {
+        Chart(Array(test.points.enumerated()), id: \.offset) { item in
+            LineMark(x: .value("Seconds", item.element.seconds), y: .value("Volts", item.element.volts))
+                .foregroundStyle(.cyan)
+        }
+        .chartXAxisLabel("seconds")
+        .chartYAxisLabel("V at the OBD port")
+        .chartYScale(domain: .automatic(includesZero: false))
+        .frame(height: 140)
+    }
+}
+
+struct StartUpFigures: View {
+    let test: StartUpTest
+
+    var body: some View {
+        VStack(spacing: 6) {
+            row("Resting", volts(test.restingVolts))
+            row("Lowest while starting", volts(test.lowestVolts))
+            row("Time to READY", test.secondsToReady.map { String(format: "%.1f s", $0) } ?? "–")
+            row("After a minute", volts(test.settledVolts))
+            row("Readings a second", String(format: "%.1f", test.samplesPerSecond))
+        }
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).monospacedDigit()
+        }
+        .font(.subheadline)
+    }
+}

@@ -35,6 +35,7 @@ struct HomeView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    TwelveVoltCard()
                     if electric, let report = battery.report {
                         LastHealthCard(report: report)
                     }
@@ -164,7 +165,7 @@ private struct ConnectPrompt: View {
             Label(obd.adapterConnected ? "Waiting for the car" : "Not connected", systemImage: "cable.connector")
                 .font(.headline)
             Text(obd.adapterConnected
-                ? "Switch the car on (ready, or start without the brake), then tap Retry."
+                ? "Switch the car on (ready, or start without the brake), then tap Retry. If it won't start, the 12 V battery below still shows the voltage at the OBD port."
                 : "Plug your OBD adapter in under the dashboard, switch the car on and tap Connect.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)

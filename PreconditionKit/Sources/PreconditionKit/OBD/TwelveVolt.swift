@@ -173,6 +173,25 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
     }
 
     public var volts: Double? { batteryVolts ?? portVolts }
+
+    /// Kept for each car.
+    public static let limitPerCar = 120
+
+    /// `list` with `snapshot` replacing the one with its id, or added, in date order; the car's oldest go
+    /// past `limitPerCar`.
+    public static func adding(_ snapshot: TwelveVoltSnapshot, to list: [TwelveVoltSnapshot]) -> [TwelveVoltSnapshot] {
+        var out = list.filter { $0.id != snapshot.id }
+        out.append(snapshot)
+        out.sort { $0.date < $1.date }
+        var extra = out.filter { $0.car == snapshot.car }.count - limitPerCar
+        out.removeAll { s in
+            guard extra > 0, s.car == snapshot.car else { return false }
+            extra -= 1
+            return true
+        }
+        return out
+    }
+
     /// A low voltage after a proper rest.
     public var isLowAtRest: Bool {
         guard power.isOff, rested == true, let volts else { return false }

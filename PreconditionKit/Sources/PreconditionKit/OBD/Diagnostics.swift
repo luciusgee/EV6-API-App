@@ -222,6 +222,27 @@ public struct Diagnostics: Sendable {
         return out
     }
 
+    /// The modules behind the 12 V battery and charging.
+    public static let twelveVoltModules: [ECU] = [ICCU.header, EGMP.bms, EGMPSensors.vcu].map(ECU.named)
+
+    /// Codes from just those modules, for a quick look. A module that doesn't answer is skipped; throws
+    /// when none does.
+    public func twelveVoltCodes() async throws -> [TroubleCode] {
+        var out: [TroubleCode] = []
+        var answered = false
+        var lastError: Error?
+        for ecu in Self.twelveVoltModules {
+            do {
+                out += try await troubleCodes(ecu)
+                answered = true
+            } catch {
+                lastError = error
+            }
+        }
+        if !answered { throw lastError ?? OBDError.noData }
+        return out
+    }
+
     /// Clears one module's codes (UDS 14 FFFFFF).
     public func clear(_ ecu: ECU) async throws {
         _ = try await elm.read(OBDRequest(header: ecu.header, service: 0x14, parameter: [0xFF, 0xFF, 0xFF], echo: 0))

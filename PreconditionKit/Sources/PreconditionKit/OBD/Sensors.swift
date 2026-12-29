@@ -88,8 +88,19 @@ public enum EGMPSensors {
 
     static func pid(_ p: UInt8) -> OBDRequest { OBDRequest(header: OBDRequest.broadcast, service: 0x01, parameter: [p]) }
 
-    /// With the ICCU on its usual request. `sensors(iccu:)` for a car that uses the 2025 one.
+    /// With the ICCU on its usual request.
     public static let all = sensors(iccu: ICCU.ldc)
+    private static let all2025 = sensors(iccu: ICCU.ldc2025)
+    private static let withoutICCU = sensors(iccu: nil)
+
+    /// The list for a car whose ICCU answers `iccu`; nil when it has no 12 V data to give.
+    public static func catalogue(iccu: OBDRequest?) -> [Sensor] {
+        switch iccu {
+        case nil: return withoutICCU
+        case ICCU.ldc2025: return all2025
+        default: return all
+        }
+    }
 
     /// The 12 V battery's voltage as the BMS sees it (byte 29 of its main page).
     static let bms12Volts = Sensor("bms12Volts", "12 V battery (from the BMS)", .twelveVolt, unit: "V", request: bms0101, range: 10...15.5, decimals: 1) { d in

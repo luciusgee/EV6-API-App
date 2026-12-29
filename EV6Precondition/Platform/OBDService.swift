@@ -43,6 +43,10 @@ final class OBDService {
     private(set) var answersEGMP = false
     /// Standard PIDs the car supports, for cars read with standard OBD-II.
     private(set) var supportedPIDs: Set<UInt8> = []
+    /// Whether the ICCU gives its 12 V data, and on which request. Nil until asked.
+    private(set) var iccu: ICCU.Availability?
+    /// The loop is held off while something else needs the adapter to itself (the start-up test).
+    @ObservationIgnored private var livePaused = false
     /// The charge being recorded, while the car charges.
     private(set) var charge: ChargeSession?
     @ObservationIgnored private var notChargingSince: Date?
@@ -116,6 +120,8 @@ final class OBDService {
         vin = nil
         answersEGMP = false
         supportedPIDs = []
+        iccu = nil
+        livePaused = false
         adapterVersion = nil
     }
 
@@ -284,9 +290,51 @@ final class OBDService {
                 prefs.packKWh = nil
             }
         }
+        if answersEGMP {
+            await probeICCU()
+            guard self.elm === elm else { return }
+        }
         carState = .connected
         if demo == nil { recoverCharge() }
         restartIfNeeded()
+    }
+
+    // MARK: ICCU
+
+    private static let iccuKey = "iccuRequests"
+
+    /// The request this car's ICCU answered before.
+    private var rememberedICCU: OBDRequest? {
+        guard demo == nil, let vin = prefs.vin,
+              let saved = (UserDefaults.standard.dictionary(forKey: Self.iccuKey) as? [String: String])?[vin] else { return nil }
+        return [ICCU.ldc, ICCU.ldc2025].first { $0.command == saved }
+    }
+
+    /// Finds out which request the ICCU answers, and remembers it for this car. Call again while it's
+    /// `.asleep`: the module may wake later.
+    func probeICCU() async {
+        guard let elm, answersEGMP else { return }
+        let found = await ICCU.probe(elm, known: rememberedICCU)
+        guard self.elm === elm else { return }
+        iccu = found
+        if case .available(let request) = found, demo == nil, let vin = prefs.vin {
+            var saved = UserDefaults.standard.dictionary(forKey: Self.iccuKey) as? [String: String] ?? [:]
+            if saved[vin] != request.command {
+                saved[vin] = request.command
+                UserDefaults.standard.set(saved, forKey: Self.iccuKey)
+            }
+        }
+        if live { restartIfNeeded() }
+    }
+
+    /// Every sensor of the chosen kind of car, whether or not it's connected.
+    private var catalogue: [Sensor] {
+        guard prefs.platform == .egmp else { return prefs.platform.sensors }
+        switch iccu {
+        case .available(let request)?: return EGMPSensors.catalogue(iccu: request)
+        case .unsupported?: return EGMPSensors.catalogue(iccu: nil)
+        case .asleep?, nil: return EGMPSensors.catalogue(iccu: rememberedICCU ?? ICCU.ldc)
+        }
     }
 
     /// Checks again whether the car answers (after switching it on).
@@ -310,21 +358,32 @@ final class OBDService {
 
     /// The sensors this car can be asked for.
     var sensors: [Sensor] {
-        let all = prefs.platform.sensors
+        let all = catalogue
         guard prefs.platform == .generic, !supportedPIDs.isEmpty else { return all }
         return all.filter { GenericSensors.pidNumber($0).map(supportedPIDs.contains) ?? true }
     }
 
-    func sensor(_ id: String) -> Sensor? { prefs.platform.sensor(id) }
+    func sensor(_ id: String) -> Sensor? { catalogue.first { $0.id == id } }
+
+    /// The latest values read within `seconds`. One module can fall silent while the others answer, which
+    /// leaves its last values in `latest`.
+    func fresh(_ ids: [String], within seconds: TimeInterval = 10, now: Date = Date()) -> [String: Double] {
+        var out: [String: Double] = [:]
+        for id in ids {
+            if let last = history[id]?.last, now.timeIntervalSince(last.0) <= seconds { out[id] = last.1 }
+        }
+        return out
+    }
 
     /// A simulated EV6 instead of a real car, to try everything without an adapter.
-    func startDemo() {
+    func startDemo(_ scenario: DemoScenario = .healthy) {
         disconnect()
+        demoScenario = scenario
         saveForDemo()
         // The demo is an EV6 even with detection off and another car chosen (put back after).
         prefs.modelId = "kia.ev6"
         prefs.packKWh = nil
-        let fake = FakeOBDAdapter()
+        let fake = FakeOBDAdapter(car: scenario.car(now: Date()))
         demo = fake
         Task { await start(transport: fake) }
     }
@@ -350,6 +409,9 @@ final class OBDService {
     }
 
     // MARK: Demo
+
+    /// The 12 V situation the demo car is in.
+    private(set) var demoScenario: DemoScenario = .healthy
 
     private static let demoRestoreKey = "demoRestorePrefs"
 
@@ -404,7 +466,7 @@ final class OBDService {
             pollerSensors = sensors
             return
         }
-        guard let elm, carState == .connected else { return }
+        guard let elm, carState == .connected, !livePaused else { return }
         live = true
         ScreenAwake.hold("live")
         let poller = LivePoller(elm: elm, sensors: sensors)
@@ -452,6 +514,16 @@ final class OBDService {
     }
 
     @ObservationIgnored private var pollerSensors: [Sensor] = []
+
+    func pauseLive() {
+        livePaused = true
+        stopLive()
+    }
+
+    func resumeLive() {
+        livePaused = false
+        restartIfNeeded()
+    }
 
     func stopLive() {
         loop?.cancel()

@@ -23,6 +23,10 @@ enum WhatsNew {
     }
 
     static let releases: [Release] = [
+        Release(number: 6, title: "A start-up test that catches the start", items: [
+            Item("bolt.car.fill", "Records every start", "The test keeps going however low the battery, catches Start even if you press it early, and fills in the lowest voltage and the time to READY."),
+            Item("dial.low", "Uses your adapter's correction", "The start-up test corrects the voltage before judging it. Until your adapter has been checked, it shows the figure as uncalibrated instead of calling it too low."),
+        ]),
         Release(number: 5, title: "Fixed on a real drive", items: [
             Item("car.fill", "READY when you're driving", "The first version looked at flags these cars never set. READY now comes from the gear, movement, and the high-voltage system. If the car is clearly charging its 12 V battery, the app says so even when it can't tell READY."),
             Item("dial.low", "Your adapter, corrected", "Adapters can read a volt out. The app compares yours with the car's own figures, corrects it, and won't call a battery low or flat until it has."),

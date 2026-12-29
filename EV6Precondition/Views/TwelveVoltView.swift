@@ -473,6 +473,17 @@ private struct StartUpTestSection: View {
             if let test = monitor.startTest {
                 Text(instruction(test)).font(.subheadline.weight(.semibold))
                 if test.points.count > 2 { StartUpChart(test: test) }
+                if let resting = test.restingVolts {
+                    if !test.calibrated {
+                        Label(String(format: "%.1f V, uncalibrated: this adapter hasn't been checked against the car yet, so it could be a volt out.", resting), systemImage: "questionmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else if test.isWeak {
+                        Label(String(format: "%.1f V is very low. Try the start once only; if it fails, charge the 12 V battery instead of trying again.", resting), systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
                 StartUpFigures(test: test)
                 if monitor.startTestRunning {
                     if test.phase == .waiting, obd.demo != nil {
@@ -507,8 +518,7 @@ private struct StartUpTestSection: View {
     private func instruction(_ test: StartUpTest) -> String {
         switch test.phase {
         case .resting: return "Measuring the resting voltage. Leave the car alone."
-        case .tooWeak(let v): return String(format: "%.1f V is too low to test. Charge the battery first rather than trying to start it repeatedly.", v)
-        case .waiting: return "Now press the brake and Start." + (test.calibrated ? "" : " This adapter hasn't been checked against the car yet, so take the figures as rough.")
+        case .waiting: return "Now press the brake and Start. It's still recording."
         case .starting: return "Starting… waiting for READY."
         case .settling: return "READY. Watching the voltage for a minute."
         case .noStart: return "No start seen. Begin again when you're ready."
@@ -537,9 +547,9 @@ struct StartUpFigures: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            row("Resting", volts(test.restingVolts))
+            row(test.calibrated ? "Resting" : "Resting (uncalibrated)", volts(test.restingVolts))
             row("Lowest while starting", volts(test.lowestVolts))
-            row("Time to READY", test.secondsToReady.map { String(format: "%.1f s", $0) } ?? "–")
+            row(test.readyFromVoltage ? "Time to charging" : "Time to READY", test.secondsToReady.map { String(format: "%.1f s", $0) } ?? "–")
             row("After a minute", volts(test.settledVolts))
             row("Readings a second", String(format: "%.1f", test.samplesPerSecond))
         }

@@ -295,10 +295,15 @@ final class TwelveVoltAnalysisTests: XCTestCase {
         XCTAssertEqual(test.samplesPerSecond, 5, accuracy: 0.1)
     }
 
-    func testStartUpWontAskAWeakBattery() {
+    func testStartUpWarnsAboutAWeakBatteryButKeepsRecording() {
         var test = StartUpTest()
         for i in 0...10 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 11.6) }
-        XCTAssertEqual(test.phase, .tooWeak(11.6))
+        XCTAssertTrue(test.isWeak)
+        XCTAssertEqual(test.phase, .waiting)
+        test.add(at: t0.addingTimeInterval(11), volts: 10.2)
+        test.add(at: t0.addingTimeInterval(13), volts: 14.4)
+        XCTAssertEqual(test.lowestVolts, 10.2)
+        XCTAssertEqual(test.secondsToReady ?? 0, 3, accuracy: 0.01)
     }
 
     func testNoDipSeenStaysNone() {

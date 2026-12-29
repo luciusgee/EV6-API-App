@@ -602,7 +602,8 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
 }
 
 /// The guided start-up test: the voltage at the OBD port from resting, through the press of Start, to a
-/// minute after READY.
+/// minute after READY. It records whatever happens, however low the battery: a start that isn't caught
+/// can't be asked for again on a weak one.
 public struct StartUpTest: Equatable, Sendable {
     public struct Point: Codable, Equatable, Sendable {
         public var seconds: Double
@@ -612,8 +613,6 @@ public struct StartUpTest: Equatable, Sendable {
     public enum Phase: Equatable, Sendable {
         /// Measuring the resting voltage.
         case resting
-        /// Too low to ask for a start.
-        case tooWeak(Double)
         /// Press Start.
         case waiting
         case starting
@@ -628,36 +627,40 @@ public struct StartUpTest: Equatable, Sendable {
     public private(set) var points: [Point] = []
     public private(set) var restingVolts: Double?
     public private(set) var lowestVolts: Double?
-    /// From the first drop to READY; nil when READY never showed.
+    /// From the start of the dip to READY; nil when either wasn't seen.
     public private(set) var secondsToReady: Double?
+    /// The car didn't say READY, so its moment is taken from the voltage jumping as charging began.
+    public private(set) var readyFromVoltage = false
     public private(set) var settledVolts: Double?
     private var began: Date?
     private var dropAt: Date?
 
     /// Resting readings before asking for a start.
     public static let restingSeconds = 5.0
-    /// A drop this far below resting means Start was pressed, V.
-    public static let dropVolts = 0.3
+    /// A drop this far below resting means something has switched on, V. Adapters read in steps of 0.1.
+    public static let dropVolts = 0.2
+    /// A rise this far above resting means the 12 V battery is being charged, V.
+    public static let riseVolts = 0.8
     public static let settleSeconds = 60.0
-    /// Give up on READY after this long.
+    /// Give up on READY this long after the last drop.
     public static let giveUpAfter = 120.0
     /// Or on Start being pressed.
     public static let waitFor = 300.0
+    /// A start takes a few seconds; an earlier dip was a door or a light.
+    static let startWindow = 20.0
 
-    public var isOver: Bool {
-        switch phase {
-        case .finished, .noStart, .tooWeak: return true
-        default: return false
-        }
-    }
+    public var isOver: Bool { phase == .finished || phase == .noStart }
 
     /// The adapter's readings have been checked against the car's: without that, a low one is no reason to
-    /// refuse, nor evidence of anything.
+    /// warn, nor evidence of anything.
     public let calibrated: Bool
 
     public init(calibrated: Bool = true) {
         self.calibrated = calibrated
     }
+
+    /// Low enough, on a reading that can be trusted, to warn against trying more than once.
+    public var isWeak: Bool { calibrated && (restingVolts ?? 99) < TwelveVoltLimits.flatVolts }
 
     /// The lowest voltage, when it can be trusted as evidence.
     public var evidenceVolts: Double? { calibrated ? lowestVolts : nil }
@@ -667,36 +670,36 @@ public struct StartUpTest: Equatable, Sendable {
         let start = began ?? at
         began = start
         let t = at.timeIntervalSince(start)
+        let before = TwelveVoltAnalysis.median(points.map(\.volts))
         points.append(Point(seconds: t, volts: volts))
         switch phase {
         case .resting:
-            guard t >= Self.restingSeconds, points.count >= TwelveVoltLimits.minimumSamples else { return }
-            let resting = TwelveVoltAnalysis.median(points.map(\.volts))!
-            restingVolts = resting
-            phase = calibrated && resting < TwelveVoltLimits.flatVolts ? .tooWeak(resting) : .waiting
-        case .waiting:
-            if let restingVolts, volts <= restingVolts - Self.dropVolts {
-                dropAt = at
-                lowestVolts = volts
-                phase = .starting
-            } else if t > Self.waitFor {
-                phase = .noStart
+            if points.count > TwelveVoltLimits.minimumSamples, let before, Self.dropped(volts, from: before) || Self.risen(volts, from: before) {
+                // Start was pressed before being asked for.
+                restingVolts = before
+                phase = .waiting
+                react(at: at, volts: volts)
+            } else if t >= Self.restingSeconds, points.count >= TwelveVoltLimits.minimumSamples {
+                restingVolts = TwelveVoltAnalysis.median(points.map(\.volts))
+                phase = .waiting
             }
+        case .waiting:
+            react(at: at, volts: volts)
+            if phase == .waiting, t > Self.waitFor { phase = .noStart }
         case .starting:
             lowestVolts = min(lowestVolts ?? volts, volts)
-            if let dropAt, at.timeIntervalSince(dropAt) > Self.giveUpAfter { phase = .finished }
+            react(at: at, volts: volts)
+            if phase == .starting, let dropAt, at.timeIntervalSince(dropAt) > Self.giveUpAfter { phase = .finished }
         case .settling(let since):
             // The dip can come just after READY shows. None seen stays none: the charging voltage isn't one.
-            if let low = lowestVolts {
-                lowestVolts = min(low, volts)
-            } else if let restingVolts, volts <= restingVolts - Self.dropVolts {
-                lowestVolts = volts
+            if at.timeIntervalSince(since) < 10, let restingVolts, Self.dropped(volts, from: restingVolts) {
+                lowestVolts = min(lowestVolts ?? volts, volts)
             }
             if at.timeIntervalSince(since) >= Self.settleSeconds {
                 settledVolts = TwelveVoltAnalysis.median(points.suffix(5).map(\.volts))
                 phase = .finished
             }
-        case .tooWeak, .finished, .noStart:
+        case .finished, .noStart:
             break
         }
     }
@@ -704,15 +707,46 @@ public struct StartUpTest: Equatable, Sendable {
     /// The car says READY.
     public mutating func ready(at: Date) {
         switch phase {
-        case .waiting:
-            // Too quick to see at this sampling speed.
-            phase = .settling(since: at)
-        case .starting:
-            secondsToReady = dropAt.map { max(0, at.timeIntervalSince($0)) }
-            phase = .settling(since: at)
-        default:
-            break
+        case .resting, .waiting, .starting: started(at: at, fromVoltage: false)
+        case .settling where readyFromVoltage: started(at: at, fromVoltage: false)
+        default: break
         }
+    }
+
+    private static func dropped(_ v: Double, from resting: Double) -> Bool { resting - v >= dropVolts - 0.001 }
+    private static func risen(_ v: Double, from resting: Double) -> Bool { v - resting >= riseVolts - 0.001 }
+
+    private mutating func react(at: Date, volts: Double) {
+        guard let restingVolts else { return }
+        if Self.risen(volts, from: restingVolts) {
+            started(at: at, fromVoltage: true)
+        } else if phase == .waiting, Self.dropped(volts, from: restingVolts) {
+            dropAt = at
+            lowestVolts = volts
+            phase = .starting
+        }
+    }
+
+    /// READY: works back to the dip that led to it. A door opened a minute before isn't part of the start.
+    private mutating func started(at: Date, fromVoltage: Bool) {
+        guard let began else { return }
+        if restingVolts == nil { restingVolts = TwelveVoltAnalysis.median(points.map(\.volts)) }
+        readyFromVoltage = fromVoltage
+        phase = .settling(since: at)
+        let end = at.timeIntervalSince(began)
+        let window = points.filter { $0.seconds >= end - Self.startWindow && $0.seconds <= end }
+        guard let low = window.min(by: { $0.volts < $1.volts }) else { return }
+        let earlier = window.filter { $0.seconds < low.seconds }
+        guard let level = earlier.map(\.volts).max(), Self.dropped(low.volts, from: level),
+              let last = earlier.last(where: { $0.volts >= level - 0.101 }) else {
+            // No dip in the last few seconds: READY came without one that could be seen.
+            secondsToReady = nil
+            if dropAt.map({ at.timeIntervalSince($0) > Self.startWindow }) ?? true { lowestVolts = nil }
+            return
+        }
+        // Between the last reading before the fall and the first in it, nobody knows: take the earlier.
+        lowestVolts = low.volts
+        secondsToReady = max(0, end - last.seconds)
     }
 
     public var samplesPerSecond: Double {
@@ -720,5 +754,5 @@ public struct StartUpTest: Equatable, Sendable {
         return Double(points.count - 1) / last.seconds
     }
 
-    public static let samplingNote = "The adapter reads the voltage a few times a second, so very short dips can be missed."
+    public static let samplingNote = "The adapter reads in steps of 0.1 V, several times a second at best, so very short dips can be missed."
 }

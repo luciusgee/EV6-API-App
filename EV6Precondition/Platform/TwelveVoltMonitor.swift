@@ -326,7 +326,9 @@ final class TwelveVoltMonitor {
                 // Now and then while waiting, in case the drop was too quick to see.
                 let phase = self.startTest?.phase
                 let every: TimeInterval = phase == .starting ? 0.5 : 3
-                if phase == .starting || phase == .waiting, Date().timeIntervalSince(askedAt) > every {
+                // Charging began before the car said anything: it may still say when it was READY.
+                let unsaid = self.startTest?.readyFromVoltage == true && self.startTest?.secondsToReady == nil
+                if phase == .starting || phase == .waiting || unsaid, Date().timeIntervalSince(askedAt) > every {
                     askedAt = Date()
                     if await Self.isReady(elm), !Task.isCancelled { self.startTest?.ready(at: Date()) }
                 }

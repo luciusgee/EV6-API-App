@@ -152,6 +152,91 @@ final class RealCarTests: XCTestCase {
         XCTAssertNil(test.evidenceVolts)
     }
 
+    // MARK: 7 and 8. The start-up test
+
+    /// As the graph recorded it: 11.5 V, down to 11.2 V, then 12.6 V, on an adapter reading a volt low.
+    private func realStart(_ test: inout StartUpTest, offset: Double, readyAfter: Double? = nil) {
+        func add(_ s: Double, _ v: Double) { test.add(at: t0.addingTimeInterval(s), volts: v + offset) }
+        for i in 0...30 { add(Double(i) * 0.5, 11.5) }
+        add(15.5, 11.3); add(16, 11.2); add(16.5, 11.3)
+        if let readyAfter { test.ready(at: t0.addingTimeInterval(readyAfter)) }
+        for i in 0...130 { add(17.5 + Double(i) * 0.5, 12.6) }
+    }
+
+    func testTheRealStartWithTheOffset() {
+        var test = StartUpTest(calibrated: true)
+        realStart(&test, offset: 1.0)
+        XCTAssertFalse(test.isWeak, "12.5 V once corrected")
+        XCTAssertEqual(test.phase, .finished)
+        XCTAssertEqual(test.restingVolts ?? 0, 12.5, accuracy: 0.001)
+        XCTAssertEqual(test.lowestVolts ?? 0, 12.2, accuracy: 0.001)
+        XCTAssertEqual(test.secondsToReady ?? 0, 2.5, accuracy: 0.01)
+        XCTAssertTrue(test.readyFromVoltage)
+        XCTAssertEqual(test.settledVolts ?? 0, 13.6, accuracy: 0.001)
+    }
+
+    func testTheRealStartWithoutAnOffset() {
+        var test = StartUpTest(calibrated: false)
+        realStart(&test, offset: 0, readyAfter: 17)
+        XCTAssertFalse(test.isWeak, "an unchecked reading is never called too low")
+        XCTAssertEqual(test.phase, .finished)
+        XCTAssertEqual(test.lowestVolts ?? 0, 11.2, accuracy: 0.001)
+        XCTAssertEqual(test.secondsToReady ?? 0, 2, accuracy: 0.01)
+        XCTAssertFalse(test.readyFromVoltage, "the car said so")
+        XCTAssertNil(test.evidenceVolts)
+    }
+
+    /// Read off the graph from 8:44 pm, 22 readings a second: Start was pressed a second and a half in, while
+    /// the resting voltage was still being measured.
+    func testTheTraceFromTheCar() {
+        for offset in [0.0, 1.0] {
+            var test = StartUpTest(calibrated: offset > 0)
+            for i in 0..<(66 * 22) {
+                let t = Double(i) / 22
+                let v: Double
+                switch t {
+                case ..<1.27: v = 11.5
+                case ..<1.36: v = 11.4
+                case ..<1.5: v = 11.5
+                case ..<1.58: v = 11.4
+                case ..<3.23: v = 11.3
+                case ..<3.77: v = 11.2
+                case ..<3.86: v = 12.4
+                default: v = i % 7 == 0 ? 12.7 : 12.6
+                }
+                test.add(at: t0.addingTimeInterval(t), volts: v + offset)
+            }
+            XCTAssertFalse(test.isWeak)
+            XCTAssertEqual(test.phase, .finished)
+            XCTAssertEqual(test.restingVolts ?? 0, 11.5 + offset, accuracy: 0.001)
+            XCTAssertEqual(test.lowestVolts ?? 0, 11.2 + offset, accuracy: 0.001)
+            XCTAssertEqual(test.secondsToReady ?? 0, 2.2, accuracy: 0.15)
+            XCTAssertTrue(test.readyFromVoltage)
+            XCTAssertEqual(test.settledVolts ?? 0, 12.6 + offset, accuracy: 0.11)
+        }
+    }
+
+    func testStartPressedTooSoonIsStillCaught() {
+        var test = StartUpTest()
+        for i in 0...4 { test.add(at: t0.addingTimeInterval(Double(i) * 0.5), volts: 12.5) }
+        test.add(at: t0.addingTimeInterval(2.5), volts: 11.8)
+        test.ready(at: t0.addingTimeInterval(4))
+        XCTAssertEqual(test.restingVolts, 12.5)
+        XCTAssertEqual(test.lowestVolts, 11.8)
+        XCTAssertEqual(test.secondsToReady ?? 0, 2, accuracy: 0.01)
+    }
+
+    /// Opening the door drops the voltage a minute before Start.
+    func testAnEarlierDipIsntTheStart() {
+        var test = StartUpTest()
+        for i in 0...10 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 12.6) }
+        for i in 11...70 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 12.3) }
+        test.add(at: t0.addingTimeInterval(71), volts: 11.7)
+        test.ready(at: t0.addingTimeInterval(73))
+        XCTAssertEqual(test.lowestVolts, 11.7)
+        XCTAssertEqual(test.secondsToReady ?? 0, 3, accuracy: 0.01)
+    }
+
     // MARK: 3. Where a voltage came from
 
     func testThePortReadingIsCalledThat() {

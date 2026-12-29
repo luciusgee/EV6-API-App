@@ -30,6 +30,7 @@ struct MoreView: View {
                     }
                     NavigationLink { LiveDataView() } label: { Label("Live data & graphs", systemImage: "waveform.path.ecg") }
                     NavigationLink { AllSensorsView() } label: { Label("All sensors", systemImage: "list.bullet.rectangle") }
+                    NavigationLink { RawDataView() } label: { Label("Raw data", systemImage: "number") }
                     NavigationLink { ModulesView() } label: { Label("Modules & VIN", systemImage: "cpu") }
                     NavigationLink { TripView() } label: { Label("Trip computer", systemImage: "road.lanes") }
                     NavigationLink { RecordingsView() } label: { Label("Recordings", systemImage: "record.circle") }

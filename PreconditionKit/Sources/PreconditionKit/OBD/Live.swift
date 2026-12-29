@@ -28,6 +28,11 @@ public actor LivePoller {
     private var failures: [OBDRequest: Int] = [:]
     private var round = 0
     public private(set) var latest: [String: Double] = [:]
+    /// The latest reply to each request, kept only while asked for (`keepRaw`): one record a request.
+    public private(set) var raw: [OBDRequest: RawRecord] = [:]
+    private var keepingRaw = false
+    /// Known requests with no sensor behind them, read only for their raw reply.
+    private var extra: [OBDRequest] = []
 
     public init(elm: ELM327, sensors: [Sensor], now: @escaping @Sendable () -> Date = { Date() }) {
         self.elm = elm
@@ -37,6 +42,32 @@ public actor LivePoller {
 
     public func setSensors(_ s: [Sensor]) {
         sensors = s
+    }
+
+    /// Starts keeping raw replies, and reads `extra` requests too; nil stops and forgets them.
+    public func keepRaw(extra: [OBDRequest]?) {
+        keepingRaw = extra != nil
+        self.extra = extra ?? []
+        if extra == nil { raw = [:] }
+    }
+
+    private func record(_ request: OBDRequest, from start: Date, _ result: Result<[UInt8], Error>) {
+        guard keepingRaw else { return }
+        let end = now()
+        var r = raw[request] ?? RawRecord(request: request, status: .silent, at: end, seconds: 0)
+        let took = end.timeIntervalSince(start)
+        switch result {
+        case .success(let message):
+            if message.first == 0x7F { r.failed(.refused(message.count > 2 ? message[2] : 0), at: end, seconds: took) }
+            else { r.answered(message, at: end, seconds: took) }
+        case .failure(let error):
+            switch error as? OBDError {
+            case .noData?, .timeout?: r.failed(.silent, at: end, seconds: took)
+            case let e?: r.failed(.failed(e.description), at: end, seconds: took)
+            case nil: r.failed(.failed(error.localizedDescription), at: end, seconds: took)
+            }
+        }
+        raw[request] = r
     }
 
     /// The distinct requests behind the sensors, in first-seen order.
@@ -56,13 +87,17 @@ public actor LivePoller {
         var times: [String: Date] = [:]
         var anyAnswer = false
         var lastError: Error?
-        for request in Self.requests(for: sensors) {
+        let known = Self.requests(for: sensors)
+        for request in known + extra.filter({ !known.contains($0) }) {
             // Back off requests that keep failing: try them every 2nd, 4th… round, up to every 16th.
             let fails = failures[request, default: 0]
             if fails > 0 && round % min(1 << min(fails, 4), 16) != 0 { continue }
+            let asked = now()
             do {
-                let data = try await elm.read(request)
+                let message = try await elm.send(request)
                 let arrived = now()
+                record(request, from: asked, .success(message))
+                let data = try ELM327.payload(message, for: request)
                 failures[request] = 0
                 anyAnswer = true
                 let decoded = Sensor.decode(sensors, request: request, data: data)
@@ -71,6 +106,8 @@ public actor LivePoller {
             } catch let error as OBDError where error == .notConnected {
                 throw error
             } catch {
+                // A refusal came in an answer, already kept.
+                if case .rejected? = error as? OBDError {} else { record(request, from: asked, .failure(error)) }
                 failures[request, default: 0] += 1
                 lastError = error
             }

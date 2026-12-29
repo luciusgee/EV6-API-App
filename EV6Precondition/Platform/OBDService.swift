@@ -28,6 +28,11 @@ final class OBDService {
     /// Recent readings per sensor, oldest first (about 5 minutes at full speed).
     private(set) var history: [String: [(Date, Double)]] = [:]
     private(set) var samplesPerSecond: Double = 0
+    /// The latest raw reply to each request, filled only while the raw data screen asks for it.
+    private(set) var raw: [OBDRequest: RawRecord] = [:]
+    /// The known requests read only for their raw reply; nil when raw data isn't wanted.
+    @ObservationIgnored private var rawExtra: [OBDRequest]?
+    @ObservationIgnored private var rawScreens: Set<String> = []
     private(set) var recording: DataRecording?
     private(set) var recordings: [URL] = []
     var trip: TripComputer?
@@ -116,6 +121,7 @@ final class OBDService {
         elm = nil
         latest = [:]
         history = [:]
+        raw = [:]
         samplesPerSecond = 0
         vin = nil
         answersEGMP = false
@@ -476,6 +482,7 @@ final class OBDService {
         loop = Task { [weak self] in
             var times: [Date] = []
             var applied: [Sensor] = sensors
+            var appliedRaw: [OBDRequest]?
             var lastAnswer = Date()
             while !Task.isCancelled {
                 guard let self, self.loopToken == token else { return }
@@ -483,10 +490,16 @@ final class OBDService {
                     applied = self.pollerSensors
                     await poller.setSensors(applied)
                 }
+                if appliedRaw != self.rawExtra {
+                    appliedRaw = self.rawExtra
+                    await poller.keepRaw(extra: appliedRaw)
+                }
                 do {
                     let sample = try await poller.poll()
+                    let replies = appliedRaw == nil ? [:] : await poller.raw
                     // Stopped while waiting for the car: this loop no longer speaks for it.
                     guard !Task.isCancelled, self.loopToken == token else { return }
+                    if appliedRaw != nil, self.rawExtra != nil { self.raw.merge(replies) { $1 } }
                     self.apply(sample)
                     if sample.values.isEmpty {
                         if sample.at.timeIntervalSince(lastAnswer) > OBDService.quietAfter { self.carWentQuiet() }
@@ -514,6 +527,15 @@ final class OBDService {
     }
 
     @ObservationIgnored private var pollerSensors: [Sensor] = []
+
+    /// Reads every known request and keeps its raw reply, while the raw data screen is open. Pausing keeps
+    /// what was read.
+    func watchRaw(_ on: Bool, by screen: String) {
+        // The list and a reply on top of it can overlap as one replaces the other.
+        if on { rawScreens.insert(screen) } else { rawScreens.remove(screen) }
+        rawExtra = rawScreens.isEmpty ? nil : RawData.requests(sensors: [], egmp: prefs.platform == .egmp)
+        if rawScreens.isEmpty { release("raw") } else { want(sensors.map(\.id), for: "raw") }
+    }
 
     func pauseLive() {
         livePaused = true

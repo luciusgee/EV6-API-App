@@ -193,8 +193,7 @@ struct AllSensorsView: View {
     @State private var search = ""
 
     private var sensors: [Sensor] {
-        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        return q.isEmpty ? obd.sensors : obd.sensors.filter { $0.name.lowercased().contains(q) }
+        obd.sensors.filter { RawData.matches(search, sensor: $0) }
     }
 
     var body: some View {
@@ -218,7 +217,7 @@ struct AllSensorsView: View {
                 }
             }
         }
-        .searchable(text: $search, prompt: "Search sensors")
+        .searchable(text: $search, prompt: "Name, group, module or DID")
         .navigationTitle("All sensors")
         .liveSensors(obd.sensors.map(\.id), screen: "sensors")
     }

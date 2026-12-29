@@ -1,0 +1,280 @@
+import Foundation
+import XCTest
+@testable import PreconditionKit
+
+final class TwelveVoltAnalysisTests: XCTestCase {
+    private typealias Verdict = TwelveVoltAnalysis.Verdict
+
+    private func reading(ldcV: Double = 14.7, ldcA: Double = 12, amps: Double = 3, soc: Double? = 80, volts: Double = 14.6) -> ICCU.Reading {
+        var r = ICCU.Reading()
+        r.ldcVolts = ldcV
+        r.ldcAmps = ldcA
+        r.ldcInputVolts = 700
+        r.batteryAmps = amps
+        r.batterySocPercent = soc
+        r.batteryVolts = volts
+        return r
+    }
+
+    /// One sample a second, ending at t0.
+    private func run(_ seconds: Int, _ power: CarPower, _ make: (Int) -> ICCU.Reading?, port: Double? = nil) -> [TwelveVoltSample] {
+        (0...seconds).map { TwelveVoltSample(at: t0.addingTimeInterval(Double($0 - seconds)), power: power, iccu: make($0), portVolts: port) }
+    }
+
+    private func judge(_ s: [TwelveVoltSample], offFor: Double? = nil, history: [TwelveVoltSnapshot] = [], codes: [TroubleCode]? = [], startLowest: Double? = nil) -> TwelveVoltAnalysis {
+        TwelveVoltAnalysis(samples: s, now: t0, offFor: offFor, codes: codes, history: history, startLowestVolts: startLowest)
+    }
+
+    // MARK: Charging
+
+    func testChargingNormally() {
+        let a = judge(run(20, .ready, { _ in self.reading() }))
+        XCTAssertEqual(a.verdict, .chargingNormally)
+        XCTAssertTrue(a.summary.contains("not that the battery is good"))
+        XCTAssertFalse(a.isUrgent)
+        // The edges of the range, and a current near zero.
+        for v in [13.5, 15.1] { XCTAssertEqual(judge(run(20, .ready, { _ in self.reading(ldcV: v, amps: -0.8) })).verdict, .chargingNormally) }
+        for v in [13.4, 15.2] { XCTAssertEqual(judge(run(20, .ready, { _ in self.reading(ldcV: v) })).verdict, .cantTell) }
+    }
+
+    func testToppedUpIsNotAFault() {
+        let a = judge(run(300, .ready, { _ in self.reading(ldcV: 12.9, ldcA: 0, amps: -5, soc: 90, volts: 12.6) }))
+        XCTAssertEqual(a.verdict, .toppedUp)
+        XCTAssertTrue(a.summary.contains("isn't a fault"))
+        XCTAssertFalse(a.isUrgent)
+    }
+
+    func testNotChargingNeedsAMinute() {
+        let idle = { (_: Int) in self.reading(ldcV: 11.9, ldcA: 0, amps: -26, soc: 66, volts: 11.9) }
+        XCTAssertEqual(judge(run(59, .ready, idle)).verdict, .cantTell)
+        let a = judge(run(60, .ready, idle))
+        XCTAssertEqual(a.verdict, .notCharging)
+        XCTAssertTrue(a.isUrgent)
+        XCTAssertTrue(a.nextSteps.contains { $0.contains("Don't rely on the car") })
+    }
+
+    func testABriefDipIsNotAFault() {
+        let s = run(120, .ready) { i in (50...53).contains(i) ? self.reading(ldcV: 12.2, ldcA: 0, amps: -30, volts: 12.2) : self.reading() }
+        XCTAssertEqual(judge(s).verdict, .chargingNormally)
+        // The last reading alone is a dip.
+        let end = run(120, .ready) { i in i == 120 ? self.reading(ldcV: 12.2, ldcA: 0, amps: -30, volts: 12.2) : self.reading() }
+        XCTAssertEqual(judge(end).verdict, .chargingNormally)
+    }
+
+    func testAStrayReadingDoesntHideAFault() {
+        let s = run(90, .ready) { i in i == 45 ? self.reading() : self.reading(ldcV: 11.9, ldcA: 0, amps: -26, soc: 66, volts: 11.9) }
+        XCTAssertEqual(judge(s).verdict, .notCharging)
+        // Charging for a while in the middle does restart the count.
+        let back = run(90, .ready) { i in (50...60).contains(i) ? self.reading() : self.reading(ldcV: 11.9, ldcA: 0, amps: -26, soc: 66, volts: 11.9) }
+        XCTAssertEqual(judge(back).verdict, .cantTell)
+    }
+
+    func testFallingVoltageCountsAbove12point8() {
+        XCTAssertEqual(judge(run(70, .ready) { i in self.reading(ldcV: 13, ldcA: 0, amps: -10, soc: 85, volts: 13.1 - Double(i) * 0.002) }).verdict, .notCharging)
+        XCTAssertEqual(judge(run(70, .ready) { _ in self.reading(ldcV: 13, ldcA: 0, amps: -10, soc: 85, volts: 13.0) }).verdict, .cantTell)
+    }
+
+    func testAGapStartsAgain() {
+        var s = run(90, .ready) { _ in self.reading(ldcV: 11.9, ldcA: 0, amps: -26, soc: 66, volts: 11.9) }
+        s.removeSubrange(50..<70)
+        XCTAssertEqual(judge(s).verdict, .cantTell)
+    }
+
+    func testNoVerdictFromOneSampleOldSamplesOrUnknownREADY() {
+        XCTAssertEqual(judge(run(0, .ready, { _ in self.reading() })).verdict, .cantTell)
+        XCTAssertEqual(judge([]).verdict, .cantTell)
+        let old = TwelveVoltAnalysis(samples: run(20, .ready, { _ in self.reading() }), now: t0.addingTimeInterval(60), codes: [])
+        XCTAssertEqual(old.verdict, .cantTell)
+        let unknown = judge(run(90, .unknown, { _ in self.reading(ldcA: 0, amps: -26, soc: 60, volts: 11.9) }))
+        XCTAssertEqual(unknown.verdict, .cantTell)
+        XCTAssertTrue(unknown.notChecked.contains { $0.hasPrefix("READY") })
+        XCTAssertEqual(judge(run(90, .on, { _ in self.reading(ldcA: 0, amps: -26, soc: 60, volts: 11.9) })).verdict, .cantTell)
+    }
+
+    func testWithoutTheICCU() {
+        let a = TwelveVoltAnalysis(samples: run(20, .ready, { _ in nil }, port: 14.5), now: t0, iccuUnsupported: true)
+        XCTAssertEqual(a.verdict, .cantTell)
+        XCTAssertTrue(a.notChecked.contains { $0.contains("not available on this car") })
+        XCTAssertTrue(a.notChecked.contains { $0.hasPrefix("Trouble codes") })
+    }
+
+    // MARK: Off
+
+    func testRestingVoltages() {
+        func off(_ v: Double, for t: Double? = 5 * 3600) -> TwelveVoltAnalysis { judge(run(10, .asleep, { _ in nil }, port: v), offFor: t) }
+        XCTAssertEqual(off(11.9).verdict, .flat)
+        XCTAssertEqual(off(12.0).verdict, .low)
+        XCTAssertEqual(off(12.4).verdict, .low)
+        XCTAssertEqual(off(12.6).verdict, .restingNormal)
+        XCTAssertTrue(off(12.6).reasons.contains { $0.contains("OBD port") })
+        XCTAssertFalse(off(12.6).notChecked.contains { $0.contains("rested") })
+        XCTAssertTrue(off(12.6, for: 600).notChecked.contains { $0.contains("rested") })
+        XCTAssertTrue(off(12.6, for: nil).notChecked.contains { $0.contains("rested") })
+    }
+
+    // MARK: Suspect
+
+    private func visit(_ daysAgo: Double, _ power: CarPower, _ volts: Double, rested: Bool? = true, _ verdict: Verdict) -> TwelveVoltSnapshot {
+        TwelveVoltSnapshot(date: t0.addingTimeInterval(-daysAgo * 86400), car: "x", sample: TwelveVoltSample(at: t0, power: power, portVolts: volts), rested: rested, verdict: verdict)
+    }
+
+    func testSuspectNeedsRepeatedLowsDespiteCharging() {
+        let charging = run(20, .ready, { _ in self.reading() })
+        let lows = [visit(6, .asleep, 12.2, .low), visit(3, .asleep, 12.1, .low)]
+        XCTAssertEqual(judge(charging, history: lows).verdict, .suspect)
+        XCTAssertEqual(judge(charging, history: [lows[0]]).verdict, .chargingNormally, "once isn't repeated")
+        XCTAssertEqual(judge(charging, history: [visit(3.05, .asleep, 12.2, .low), lows[1]]).verdict, .chargingNormally, "the same visit")
+        XCTAssertEqual(judge(charging, history: lows.map { var s = $0; s.rested = nil; return s }).verdict, .chargingNormally, "not known to be rested")
+        XCTAssertEqual(judge(charging, history: [visit(90, .asleep, 12.2, .low), visit(80, .asleep, 12.1, .low)]).verdict, .chargingNormally, "too long ago")
+        // Never seen charging: the charger could be the cause.
+        let off = judge(run(10, .asleep, { _ in nil }, port: 12.2), offFor: 5 * 3600, history: lows)
+        XCTAssertEqual(off.verdict, .low)
+        XCTAssertTrue(off.notChecked.contains { $0.contains("the charger could be the cause") })
+        // Not charging now matters more.
+        let idle = run(70, .ready, { _ in self.reading(ldcV: 11.9, ldcA: 0, amps: -26, soc: 66, volts: 11.9) })
+        XCTAssertEqual(judge(idle, history: lows + [visit(1, .ready, 14.5, .chargingNormally)]).verdict, .notCharging)
+    }
+
+    func testDeepDropIsSuspect() {
+        let charging = run(20, .ready, { _ in self.reading() })
+        XCTAssertEqual(judge(charging, startLowest: 10.1).verdict, .suspect)
+        XCTAssertEqual(judge(charging, startLowest: 11.2).verdict, .chargingNormally)
+    }
+
+    func testCodesAreEvidenceNotAVerdict() {
+        let recall = TroubleCode(code: "P1A90", failureType: 0x96, status: 0x08, ecuHeader: 0x7E5)
+        let a = judge(run(20, .ready, { _ in self.reading() }), codes: [recall, TroubleCode(code: "C1611", ecuHeader: 0x7D1)])
+        XCTAssertEqual(a.verdict, .chargingNormally)
+        XCTAssertTrue(a.reasons.contains { $0.contains("P1A90-96: DC/DC converter input voltage sensor fault") })
+        XCTAssertFalse(a.reasons.contains { $0.contains("C1611") })
+        XCTAssertTrue(a.nextSteps.contains { $0.contains("recall") })
+    }
+
+    func testNeverSaysSafeToDrive() {
+        for scenario in DemoScenario.allCases {
+            let a = judge(run(70, .ready, { _ in self.reading() }), history: scenario.history(now: t0, car: "x"))
+            let text = ([a.title, a.summary] + a.reasons + a.nextSteps + a.notChecked).joined(separator: " ").lowercased()
+            XCTAssertFalse(text.contains("safe to drive"))
+        }
+    }
+
+    // MARK: READY
+
+    func testREADYNeedsTwoSources() {
+        func power(_ relay: Double?, _ bms: Double?, _ gateway: Double? = nil, input: Double? = nil, speed: Double? = nil) -> CarPower {
+            var v: [String: Double] = [:]
+            v["hvRelay"] = relay; v["bmsIgnition"] = bms; v["ignition"] = gateway; v["ldcInputVolts"] = input; v["speed"] = speed
+            return CarPower(values: v)
+        }
+        XCTAssertEqual(power(1, 1, 1), .ready)
+        XCTAssertEqual(power(1, 1, 1, input: 7), .ready, "a dead ICCU input doesn't hide READY")
+        XCTAssertEqual(power(1, 1, input: 700), .ready)
+        XCTAssertEqual(power(1, 1), .unknown)
+        XCTAssertEqual(power(1, 1, 0), .unknown, "they disagree")
+        XCTAssertEqual(power(1, 0, 0), .charging)
+        XCTAssertEqual(power(0, 1, 1), .on)
+        XCTAssertEqual(power(0, 0, 1), .on)
+        XCTAssertEqual(power(0, 0, 0), .awake)
+        XCTAssertEqual(power(nil, nil, 1, input: 700), .unknown, "the gateway's flag alone is no proof")
+    }
+
+    // MARK: ATRV
+
+    func testPortVoltage() async throws {
+        XCTAssertEqual(ELM327.voltage(from: "12.4V\r\r>"), 12.4)
+        XCTAssertEqual(ELM327.voltage(from: "ATRV\r12.4 V\r>"), 12.4)
+        XCTAssertEqual(ELM327.voltage(from: "14.1\r>"), 14.1)
+        XCTAssertNil(ELM327.voltage(from: "?\r\r>"))
+        XCTAssertNil(ELM327.voltage(from: "0.0V\r>"))
+        XCTAssertNil(ELM327.voltage(from: ">"))
+
+        // A silent car still has a port voltage.
+        let adapter = FakeOBDAdapter(car: DemoScenario.asleepFlat.car(now: t0), now: { t0 })
+        let elm = ELM327(transport: adapter)
+        try await elm.initialise()
+        let bms = try? await elm.read(EGMP.bmsMain)
+        XCTAssertNil(bms)
+        let volts = try await elm.readVoltage()
+        XCTAssertEqual(volts, 11.4)
+        adapter.car.aux.readsPortVoltage = false
+        let none = try await elm.readVoltage()
+        XCTAssertNil(none)
+    }
+
+    // MARK: Every demo, from the adapter up
+
+    func testEveryDemoScenarioGivesItsVerdict() async throws {
+        for scenario in DemoScenario.allCases {
+            let clock = MutableTime(t0)
+            let adapter = FakeOBDAdapter(car: scenario.car(now: t0), now: { clock.now() })
+            let elm = ELM327(transport: adapter)
+            try await elm.initialise()
+            let availability = await ICCU.probe(elm)
+            var request = ICCU.ldc
+            if case .available(let r) = availability { request = r }
+            let sensors = EGMPSensors.sensors(iccu: request).filter { TwelveVoltSample.sensorIDs.contains($0.id) }
+            var samples: [TwelveVoltSample] = []
+            for _ in 0...70 {
+                var values: [String: Double] = [:]
+                for r in LivePoller.requests(for: sensors) {
+                    if let d = try? await elm.read(r) { values.merge(Sensor.decode(sensors, request: r, data: d)) { $1 } }
+                }
+                let port = try await elm.readVoltage()
+                samples.append(TwelveVoltSample(at: clock.now(), values: values, portVolts: port, power: values.isEmpty ? .asleep : nil))
+                clock.advance(1)
+            }
+            let a = TwelveVoltAnalysis(samples: samples, now: clock.now(), offFor: scenario.offFor, codes: [], history: scenario.history(now: t0, car: "demo"))
+            XCTAssertEqual(a.verdict, scenario.expected, "\(scenario): \(a)")
+            XCTAssertEqual(availability, scenario == .newer ? .available(ICCU.ldc2025) : samples[0].power == .asleep ? .asleep : .available(ICCU.ldc))
+        }
+    }
+
+    // MARK: Start-up test
+
+    func testStartUp() async throws {
+        let clock = MutableTime(t0)
+        var car = FakeOBDAdapter.Car()
+        car.startsAt = t0.addingTimeInterval(8)
+        let elm = ELM327(transport: FakeOBDAdapter(car: car, now: { clock.now() }))
+        try await elm.initialise()
+        var test = StartUpTest()
+        let sensors = EGMPSensors.all.filter { CarPower.sensorIDs.contains($0.id) }
+        while test.phase != .finished, clock.now() < t0.addingTimeInterval(200) {
+            if let v = try await elm.readVoltage() { test.add(at: clock.now(), volts: v) }
+            var values: [String: Double] = [:]
+            for r in LivePoller.requests(for: sensors) {
+                if let d = try? await elm.read(r) { values.merge(Sensor.decode(sensors, request: r, data: d)) { $1 } }
+            }
+            if CarPower(values: values) == .ready { test.ready(at: clock.now()) }
+            clock.advance(0.2)
+        }
+        XCTAssertEqual(test.phase, .finished)
+        XCTAssertEqual(test.restingVolts, 12.6)
+        XCTAssertEqual(test.lowestVolts ?? 0, 11.4, accuracy: 0.11)
+        XCTAssertEqual(test.secondsToReady ?? 0, FakeOBDAdapter.startTime, accuracy: 0.45)
+        XCTAssertEqual(test.settledVolts, 14.8)
+        XCTAssertEqual(test.samplesPerSecond, 5, accuracy: 0.1)
+    }
+
+    func testStartUpWontAskAWeakBattery() {
+        var test = StartUpTest()
+        for i in 0...10 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 11.6) }
+        XCTAssertEqual(test.phase, .tooWeak(11.6))
+    }
+
+    func testStartUpGivesUpWithoutREADY() {
+        var test = StartUpTest()
+        for i in 0...10 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 12.5) }
+        XCTAssertEqual(test.phase, .waiting)
+        for i in 11...140 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 11.5) }
+        XCTAssertEqual(test.phase, .finished)
+        XCTAssertNil(test.secondsToReady)
+        XCTAssertEqual(test.lowestVolts, 11.5)
+    }
+
+    func testSnapshotRoundTrips() throws {
+        let s = TwelveVoltSnapshot(date: t0, car: "VIN", sample: TwelveVoltSample(at: t0, power: .ready, iccu: reading(), portVolts: 14.4), rested: false, verdict: .chargingNormally, odometerKm: 168_878)
+        XCTAssertEqual(try JSONDecoder().decode(TwelveVoltSnapshot.self, from: JSONEncoder().encode(s)), s)
+        XCTAssertEqual(s.volts, 14.6)
+    }
+}

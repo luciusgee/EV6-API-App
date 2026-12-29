@@ -41,6 +41,7 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         public var storedCodes: [TroubleCode] = []
         public var pendingCodes: [TroubleCode] = []
         public var permanentCodes: [TroubleCode] = []
+        public var vin = "KNAC381AFN5012345"
         /// The Start button is pressed at this time: asleep before it, a dip as the car wakes, then READY.
         public var startsAt: Date?
 
@@ -219,7 +220,7 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         case (0x04, _):
             state.withLock { $0.car.storedCodes = []; $0.car.pendingCodes = [] }
             return [0x44]
-        case (0x09, 0x02?): return [0x49, 0x02, 0x01] + Array("KNAC381AFN5012345".utf8)
+        case (0x09, 0x02?): return [0x49, 0x02, 0x01] + Array(car.vin.utf8)
         default: return nil
         }
     }
@@ -267,7 +268,7 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
     private func payload(header: UInt16, did: UInt16, car: Car) -> [UInt8]? {
         switch (header, did) {
         case (_, 0xF190):
-            return Array("KNAC381AFN5012345".utf8)
+            return Array(car.vin.utf8)
         case (_, 0xF187):
             return Array(String(format: "%05X-CV%03d", header, header % 1000).utf8)
         case (_, 0xF189):

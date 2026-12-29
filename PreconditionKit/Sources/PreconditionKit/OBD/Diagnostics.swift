@@ -99,8 +99,17 @@ public struct TroubleCode: Identifiable, Hashable, Codable, Sendable {
         return letter + String(format: "%01X%01X%02X", (hi >> 4) & 0x3, hi & 0x0F, lo)
     }
 
-    /// What the code means, when it's a common one.
-    public var meaning: String? { TroubleCode.known[code] }
+    /// What the code means, when it's known: with its failure type first, as some only mean something
+    /// with it. Never a guess.
+    public var meaning: String? { TroubleCode.known[displayCode] ?? TroubleCode.known[code] }
+
+    /// The code Kia's ICCU recall bulletin checks for.
+    public var isICCURecallCode: Bool { code == "P1A90" && failureType == 0x96 }
+
+    /// Bears on the 12 V battery or its charger.
+    public var concernsTwelveVolt: Bool {
+        isICCURecallCode || ["P0562", "P0563", "P0A94", "U3003"].contains(code) || ecuHeader == ICCU.header
+    }
 
     /// A short list of codes E-GMP owners actually meet, plus the generic ones every car shares.
     static let known: [String: String] = [
@@ -110,6 +119,9 @@ public struct TroubleCode: Identifiable, Hashable, Codable, Sendable {
         "P0AFA": "Hybrid/EV battery system voltage low",
         "P0B3B": "Battery voltage sense circuit",
         "P1B77": "High-voltage battery cell deviation",
+        "P0C17": "Drive motor A position sensor, calibration not learned",
+        "P1A90-96": "DC/DC converter input voltage sensor fault",
+        "U0594": "Invalid data received from hybrid/EV powertrain control module",
         "P0562": "12 V system voltage low",
         "P0563": "12 V system voltage high",
         "P0D27": "Battery charger input voltage",

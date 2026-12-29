@@ -140,6 +140,10 @@ public enum EGMPSensors {
                 return (hi - lo) / 50 * 1000
             },
 
+            // High-voltage state: `CarPower` works READY out from these.
+            Sensor("hvRelay", "High-voltage relay closed", .battery, unit: "", request: bms0101, range: 0...1) { Bytes.bit($0, 9, 0) },
+            Sensor("bmsIgnition", "Ignition on (BMS)", .battery, unit: "", request: bms0101, range: 0...1) { Bytes.bit($0, 50, 2) },
+
             // Climate
             Sensor("cabin", "Cabin", .climate, unit: "°C", request: hvac0100, range: -20...50, decimals: 1) { Bytes.u8($0, 5).map { $0 / 2 - 40 } },
             Sensor("outside", "Outside", .climate, unit: "°C", request: hvac0100, range: -20...50, decimals: 1) { Bytes.u8($0, 6).map { $0 / 2 - 40 } },

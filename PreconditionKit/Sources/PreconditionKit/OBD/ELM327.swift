@@ -237,6 +237,24 @@ public actor ELM327 {
         return Array(message.dropFirst(1 + request.echo))
     }
 
+    /// The voltage at the OBD port, measured by the adapter itself (ATRV): no control module is asked or
+    /// woken, so it works with the car asleep. Nil when the adapter can't ("?") or prints nonsense.
+    public func readVoltage() async throws -> Double? {
+        await acquire()
+        defer { release() }
+        return Self.voltage(from: try await transport.exchange("ATRV"))
+    }
+
+    /// "12.4V", "12.4", "ATRV\r12.4V".
+    static func voltage(from reply: String) -> Double? {
+        for line in lines(reply) {
+            let text = line.uppercased().replacingOccurrences(of: " ", with: "")
+            let number = text.hasSuffix("V") ? String(text.dropLast()) : text
+            if let v = Double(number), (5...20).contains(v) { return v }
+        }
+        return nil
+    }
+
     /// Whether an ECU answers at all (UDS tester present).
     public func ping(_ header: UInt16) async -> Bool {
         (try? await read(OBDRequest(header: header, service: 0x3E, parameter: [0x00]))) != nil

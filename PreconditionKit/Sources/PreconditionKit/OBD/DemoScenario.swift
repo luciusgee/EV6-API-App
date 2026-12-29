@@ -2,13 +2,14 @@ import Foundation
 
 /// Simulated 12 V situations, to see every verdict without a car.
 public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
-    case healthy, toppedUp, weakBattery, notCharging, asleepFlat, newer
+    case healthy, driving, toppedUp, weakBattery, notCharging, asleepFlat, newer
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
         case .healthy: return "Healthy and charging"
+        case .driving: return "Driving"
         case .toppedUp: return "Topped up, charging paused"
         case .weakBattery: return "Weak battery, asleep"
         case .notCharging: return "READY but not charging"
@@ -20,7 +21,7 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
     /// The verdict the app should reach.
     public var expected: TwelveVoltAnalysis.Verdict {
         switch self {
-        case .healthy, .newer: return .chargingNormally
+        case .healthy, .driving, .newer: return .chargingNormally
         case .toppedUp: return .toppedUp
         case .weakBattery: return .suspect
         case .notCharging: return .notCharging
@@ -33,6 +34,16 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .healthy:
             break
+        case .driving:
+            // As seen on a real 2022 EV6, with an adapter that reads a volt low.
+            car.drive = .cruising(since: now)
+            car.packVolts = 722
+            car.aux.ldcInputVolts = 722
+            car.aux.ldcVolts = 14.4
+            car.aux.ldcAmps = 16
+            car.aux.batteryVolts = 14.3
+            car.aux.batteryAmps = 2.4
+            car.aux.portError = -1.0
         case .toppedUp:
             car.aux.socPercent = 96
             car.aux.batteryVolts = 12.92
@@ -63,8 +74,7 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
                 TroubleCode(code: "U0594", ecuHeader: 0x7E0, raw: [0xC5, 0x94]),
             ]
             car.codes[0x7E5] = [TroubleCode(code: "P1A90", failureType: 0x96, status: 0x09, ecuHeader: 0x7E5, raw: [0x1A, 0x90, 0x96])]
-            car.codes[0x7E6] = [TroubleCode(code: "P0D94", failureType: 0x92, status: 0x08, ecuHeader: 0x7E6, raw: [0x0D, 0x94, 0x92])]
-            car.modules.insert(0x7E6)
+            car.codes[ECU.vcms] = [TroubleCode(code: "P0D94", failureType: 0x92, status: 0x08, ecuHeader: ECU.vcms, raw: [0x0D, 0x94, 0x92])]
         case .asleepFlat:
             car.asleep = true
             car.aux.restingVolts = 11.4
@@ -73,6 +83,12 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
             car.vin = "KNAC381AFS5012345"
         }
         return car
+    }
+
+    /// What's already known about the simulated adapter's own voltage reading: nothing while driving, so the
+    /// app can be seen learning it.
+    public var calibration: PortCalibration {
+        self == .driving ? PortCalibration() : PortCalibration(offset: 0)
     }
 
     /// How long the simulated car has been off.
@@ -91,9 +107,9 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
         charging.ldcVolts = 14.8
         charging.ldcAmps = 33
         return [
-            visit(9, TwelveVoltSample(at: now, power: .asleep, portVolts: 12.2), .low),
+            visit(9, TwelveVoltSample(at: now, power: .asleep, portVolts: 12.2, portCalibrated: true), .low),
             visit(8.9, TwelveVoltSample(at: now, power: .ready, iccu: charging), .chargingNormally),
-            visit(4, TwelveVoltSample(at: now, power: .asleep, portVolts: 12.1), .low),
+            visit(4, TwelveVoltSample(at: now, power: .asleep, portVolts: 12.1, portCalibrated: true), .low),
         ]
     }
 }

@@ -111,6 +111,24 @@ struct SensorChart: View {
         return points.filter { last.timeIntervalSince($0.0) <= window }.map { (t, v) in (t, convert ? v / DisplayText.kmPerMile : v) }
     }
 
+    private struct Point: Identifiable {
+        let id: Int
+        let at: Date
+        let value: Double
+        let stretch: Int
+    }
+
+    /// Each unbroken stretch is its own line, so none is drawn across a gap.
+    private var marks: [Point] {
+        var n = 0
+        return Gaps.split(shown.map { ($0.0, $0.1) }).enumerated().flatMap { stretch, list in
+            list.map { p in
+                n += 1
+                return Point(id: n, at: p.at, value: p.value, stretch: stretch)
+            }
+        }
+    }
+
     var body: some View {
         if shown.count < 2 {
             Text("Waiting for readings…")
@@ -118,11 +136,11 @@ struct SensorChart: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            Chart(Array(shown.enumerated()), id: \.offset) { item in
-                LineMark(x: .value("Time", item.element.0), y: .value(sensor.name, item.element.1))
+            Chart(marks) { p in
+                LineMark(x: .value("Time", p.at), y: .value(sensor.name, p.value), series: .value("Stretch", p.stretch))
                     .interpolationMethod(.monotone)
                     .foregroundStyle(Color.accentColor)
-                AreaMark(x: .value("Time", item.element.0), y: .value(sensor.name, item.element.1))
+                AreaMark(x: .value("Time", p.at), y: .value(sensor.name, p.value), series: .value("Stretch", p.stretch))
                     .interpolationMethod(.monotone)
                     .foregroundStyle(Color.accentColor.opacity(0.12).gradient)
             }

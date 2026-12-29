@@ -120,6 +120,10 @@ public enum EGMPSensors {
             Sensor("rpmRear", "Rear motor", .drive, unit: "rpm", request: bms0101, range: -2000...15000) { Bytes.s16($0, 55) },
             Sensor("accelerator", "Accelerator", .drive, unit: "%", request: vcuE004, range: 0...100) { Bytes.u8($0, 9).map { $0 / 2 } },
             Sensor("gear", "Gear", .drive, unit: "", request: vcuE004, range: 0...7) { d in Bytes.u8(d, 14).map { Double(Int($0) & 0x0F) } },
+            Sensor("vcuSpeed", "Speed (vehicle control)", .drive, unit: "km/h", request: vcuE004, range: -20...250) { d in
+                guard d.count > 14 else { return nil }
+                return Double(Int16(bitPattern: UInt16(d[11]) << 8 | UInt16(d[10]))) / 64
+            },
             Sensor("odometer", "Odometer", .drive, unit: "km", request: clusterB002, range: 0...500_000) { d in
                 if let km = Bytes.u24(d, 6), km > 0 { return km }
                 return Bytes.u24(d, 9).flatMap { $0 > 0 ? $0 * 1.609344 : nil }
@@ -151,9 +155,18 @@ public enum EGMPSensors {
                 return (hi - lo) / 50 * 1000
             },
 
-            // High-voltage state: `CarPower` works READY out from these.
-            Sensor("hvRelay", "High-voltage relay closed", .battery, unit: "", request: bms0101, range: 0...1) { Bytes.bit($0, 9, 0) },
-            Sensor("bmsIgnition", "Ignition on (BMS)", .battery, unit: "", request: bms0101, range: 0...1) { Bytes.bit($0, 50, 2) },
+            // High-voltage state: `CarPower` works READY out from these. (Bytes 9 and 50, the relay and
+            // ignition flags of older Konas and Niros, are always 0 on E-GMP cars, driving or not.)
+            Sensor("inverterVolts", "Inverter voltage", .battery, unit: "V", request: bms0101, range: 0...850) { Bytes.u16($0, 51).flatMap { $0 <= 1000 ? $0 : nil } },
+            Sensor("hvLive", "High voltage on", .battery, unit: "", request: bms0101, range: 0...1) { d in
+                guard let inverter = Bytes.u16(d, 51), let pack = Bytes.u16(d, 12).map({ $0 / 10 }), pack > 300 else { return nil }
+                return abs(inverter - pack) <= 15 ? 1 : 0
+            },
+            // The charge power limits are only given with a charger connected.
+            Sensor("charger", "Charger connected", .battery, unit: "", request: bms0101, range: 0...1) { d in
+                guard d.count > 12 else { return nil }
+                return d[5...8].contains { $0 != 0 } ? 1 : 0
+            },
 
             // Climate
             Sensor("cabin", "Cabin", .climate, unit: "°C", request: hvac0100, range: -20...50, decimals: 1) { Bytes.u8($0, 5).map { $0 / 2 - 40 } },
@@ -183,6 +196,11 @@ public enum EGMPSensors {
         }
         if let iccu { s += ICCU.sensors(iccu) }
         s.append(bms12Volts)
+        s.append(Sensor("vcu12Volts", "12 V system (vehicle control)", .twelveVolt, unit: "V", request: vcuE004, range: 10...15.5, decimals: 2) { d in
+            guard d.count > 14 else { return nil }
+            let v = Double(Int(d[13]) << 8 | Int(d[12])) * 0.0004883
+            return (6...18).contains(v) ? v : nil
+        })
         s += standard
         return s
     }

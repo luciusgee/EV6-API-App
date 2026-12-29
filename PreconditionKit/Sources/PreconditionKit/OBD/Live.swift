@@ -44,6 +44,9 @@ public actor LivePoller {
         sensors = s
     }
 
+    /// Asks everything again on the next round, however often it has failed.
+    public func retryAll() { failures = [:] }
+
     /// Starts keeping raw replies, and reads `extra` requests too; nil stops and forgets them.
     public func keepRaw(extra: [OBDRequest]?) {
         keepingRaw = extra != nil

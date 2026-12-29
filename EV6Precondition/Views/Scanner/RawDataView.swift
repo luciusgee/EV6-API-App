@@ -72,19 +72,22 @@ struct RawDataView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    exports = export()
-                    exporting = true
+                    Task {
+                        let log = await obd.elm?.log ?? []
+                        exports = export(log)
+                        exporting = true
+                    }
                 } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
-                .disabled(obd.raw.isEmpty)
+                .disabled(obd.elm == nil)
             }
         }
         .sheet(isPresented: $exporting) {
             NavigationStack {
                 List {
                     ShareLink(items: exports) { Label("Share JSON and CSV", systemImage: "square.and.arrow.up") }
-                    Text("Every reply read so far, as it was when you tapped Export. Your VIN is masked.")
+                    Text("Every reply read so far, and the last few hundred commands sent to the adapter, with what came back. Your VIN is masked.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -105,7 +108,7 @@ struct RawDataView: View {
     }
 
     /// JSON and CSV of everything read, with the VIN masked.
-    private func export() -> [URL] {
+    private func export(_ log: [ELM327.Exchange]) -> [URL] {
         let records = requests.compactMap { obd.raw[$0] }
         let sensors = obd.sensors
         let f = DateFormatter()
@@ -114,7 +117,7 @@ struct RawDataView: View {
         let base = "\(obd.demo != nil ? "DEMO " : "")Raw data \(f.string(from: Date()))"
         let folder = FileManager.default.temporaryDirectory
         let files = [
-            (folder.appendingPathComponent(base + ".json"), RawData.json(records, sensors: sensors, car: prefs.model.fullName, vin: prefs.vin, at: Date())),
+            (folder.appendingPathComponent(base + ".json"), RawData.json(records, sensors: sensors, car: prefs.model.fullName, vin: prefs.vin, at: Date(), log: log)),
             (folder.appendingPathComponent(base + ".csv"), Data(RawData.csv(records, sensors: sensors).utf8)),
         ]
         return files.compactMap { url, data in (try? data.write(to: url, options: .atomic)) == nil ? nil : url }

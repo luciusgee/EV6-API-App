@@ -50,20 +50,20 @@ final class TroubleCodeTests: XCTestCase {
         let found = try await d.scanCodes()
         XCTAssertEqual(pauses.current.count, 4, "before and after each of two modules")
         XCTAssertEqual(found.first { $0.ecu.header == 0x7E5 }?.codes.map(\.displayCode), ["P1A90-96"])
-        XCTAssertEqual(found.first { $0.ecu.header == 0x7E6 }?.codes.map(\.displayCode), ["P0D94-92"])
+        XCTAssertEqual(found.first { $0.ecu.header == 0x744 }?.codes.map(\.displayCode), ["P0D94-92"])
         XCTAssertNil(found.first { $0.ecu.header == 0x7B7 }, "not fitted")
         // Reads only.
         for c in adapter.commands where !c.hasPrefix("AT") { XCTAssertTrue(c.hasPrefix("19"), c) }
     }
 
-    func testQuickScanTouchesThreeModules() async throws {
+    func testQuickScanTouchesOnlyTheChargingModules() async throws {
         let (d, adapter) = try await diagnostics(.notCharging)
         let found = try await d.scanCodes(Diagnostics.twelveVoltModules)
         let codes = found.flatMap(\.codes)
-        XCTAssertEqual(found.count, 3)
-        XCTAssertEqual(codes.map(\.displayCode), ["P1A90-96"])
+        XCTAssertEqual(found.count, 4)
+        XCTAssertEqual(codes.map(\.displayCode), ["P1A90-96", "P0D94-92"])
         XCTAssertTrue(codes[0].isICCURecallCode)
-        XCTAssertEqual(adapter.commands.filter { $0.hasPrefix("ATSH") }, ["ATSH7E5", "ATSH7E4", "ATSH7E2"])
+        XCTAssertEqual(adapter.commands.filter { $0.hasPrefix("ATSH") }, ["ATSH7E5", "ATSH744", "ATSH7E4", "ATSH7E2"])
     }
 
     func testAnAsleepCarThrowsRatherThanSayingNoCodes() async throws {
@@ -87,7 +87,7 @@ final class TroubleCodeTests: XCTestCase {
     func testASilentModuleIsMissingFromAScanNotClean() async throws {
         let (d, _) = try await diagnostics(.notCharging) { $0.modules.remove(0x7E5) }
         let found = try await d.scanCodes(Diagnostics.twelveVoltModules)
-        XCTAssertEqual(found.map(\.ecu.header), [0x7E4, 0x7E2])
+        XCTAssertEqual(found.map(\.ecu.header), [0x744, 0x7E4, 0x7E2])
     }
 
     func testReport() {

@@ -55,6 +55,8 @@ final class OBDLink: NSObject {
     private(set) var rememberedName: String? = UserDefaults.standard.string(forKey: OBDLink.rememberedNameKey)
     private var rememberedId: String? = UserDefaults.standard.string(forKey: OBDLink.rememberedKey)
     var hasRemembered: Bool { rememberedId != nil }
+    /// The connected adapter's own id, for what's been learned about it.
+    var adapterId: String? { isReady ? rememberedId : nil }
 
     func forgetAdapter() {
         UserDefaults.standard.removeObject(forKey: Self.rememberedKey)

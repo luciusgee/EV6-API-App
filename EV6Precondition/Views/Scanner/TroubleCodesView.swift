@@ -157,16 +157,18 @@ struct TroubleCodesView: View {
 
     private var asked: String {
         switch lastScan {
-        case .twelveVolt?: return "only the ICCU, battery and vehicle control modules"
+        case .twelveVolt?: return "only " + Diagnostics.twelveVoltModules.map(\.name).joined(separator: ", ")
         case .generic?: return "OBD-II emission codes only"
         default: return "every module the app knows (\(modules.count) answered), and OBD-II emission codes"
         }
     }
 
     private var missed: [String] {
-        var out = modules.filter(\.unreadable).map(\.ecu.name)
-        if lastScan == .twelveVolt {
-            out += Diagnostics.twelveVoltModules.filter { ecu in !modules.contains { $0.ecu == ecu } }.map(\.name)
+        var out: [String] = []
+        switch lastScan {
+        case .twelveVolt?: out = Diagnostics.missing(from: modules, asked: Diagnostics.twelveVoltModules)
+        case .full?: out = Diagnostics.missing(from: modules, asked: ECU.egmp)
+        default: break
         }
         if emissionMissed { out.append("OBD-II emission codes") }
         return out
@@ -225,16 +227,18 @@ struct TroubleCodesView: View {
         guard let lastScan, !busy else {
             return generic
                 ? "Reads the engine's stored, pending and permanent emission codes (OBD-II) with the car switched on."
-                : "Scan All asks each module for its codes and takes about 30 seconds with the car switched on. The 12 V scan asks only the ICCU, battery and vehicle control modules."
+                : "Scan All asks each module for its codes and takes about 30 seconds with the car switched on. The 12 V scan asks only the ICCU, VCMS, battery and vehicle control modules."
         }
         let n = all.count
         let count = n == 0 ? "No trouble codes" : "\(n) code\(n == 1 ? "" : "s")"
         switch lastScan {
         case .generic: return n == 0 ? "No emission trouble codes." : count + "."
         case .twelveVolt:
-            return count + " in the 12 V and charging modules" + (missed.isEmpty ? "" : " that answered (no answer: \(missed.joined(separator: ", ")))")
+            return count + " in the 12 V and charging modules" + (missed.isEmpty ? "" : " that answered. Not checked: \(missed.joined(separator: ", "))")
                 + ". The other modules weren't asked."
-        case .full: return count + " in \(modules.count) modules. " + ScanSafety.warnings
+        case .full:
+            return count + " in the \(modules.count) modules that answered. "
+                + (missed.isEmpty ? "" : "Not checked, as they didn't answer or aren't fitted: \(missed.joined(separator: ", ")). ") + ScanSafety.warnings
         }
     }
 

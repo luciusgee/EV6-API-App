@@ -70,7 +70,7 @@ private struct CarHeader: View {
     @Environment(Preferences.self) private var prefs
     @Environment(BatteryReportStore.self) private var battery
 
-    private var connected: Bool { obd.carState == .connected }
+    private var connected: Bool { obd.answering }
     private var electric: Bool { prefs.platform == .egmp }
 
     private var moduleDeviations: [Double] {
@@ -102,7 +102,7 @@ private struct CarHeader: View {
                         Text(String(year)).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                stat("Status", connected ? (obd.charge != nil ? "Charging" : obd.demo != nil ? "Demo" : "Live") : "Offline",
+                stat("Status", connected && obd.charge != nil ? "Charging" : obd.adapterConnected ? obd.statusText : "Offline",
                      tint: connected ? .green : .secondary)
                 if electric {
                     stat("Power", obd.latest["power"].map { String(format: "%.1f kW", $0) } ?? "–")

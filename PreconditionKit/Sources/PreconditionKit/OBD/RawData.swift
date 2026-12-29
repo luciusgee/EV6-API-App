@@ -216,9 +216,10 @@ public enum RawData {
         var vin: String?
         var note: String
         var replies: [Entry]
+        var adapterLog: [ELM327.Exchange]
     }
 
-    public static func json(_ records: [RawRecord], sensors: [Sensor], car: String, vin: String?, at: Date) -> Data {
+    public static func json(_ records: [RawRecord], sensors: [Sensor], car: String, vin: String?, at: Date, log: [ELM327.Exchange] = []) -> Data {
         let entries = records.map { r in
             Export.Entry(
                 module: moduleName(r.request), header: String(format: "0x%03X", r.request.header), request: r.request.command, status: r.statusText,
@@ -228,7 +229,7 @@ public enum RawData {
         }
         let export = Export(
             exportedAt: at, car: car, vin: vin.map(VIN.masked),
-            note: "Replies are whole: response byte, echoed identifier, then data. Byte offsets in the app count from the data.", replies: entries
+            note: "Replies are whole: response byte, echoed identifier, then data. Byte offsets in the app count from the data. adapterLog is every recent command and its reply, oldest first.", replies: entries, adapterLog: log
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

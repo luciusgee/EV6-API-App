@@ -6,6 +6,8 @@ public enum CarPower: String, Codable, Sendable {
     case ready
     /// Plugged in and charging: the relay closed with the ignition off. The ICCU looks after the 12 V too.
     case charging
+    /// Off, with the high voltage on by itself: the car tops its 12 V battery up like this.
+    case toppingUp
     /// Switched on without READY (accessories): the 12 V battery runs everything.
     case on
     /// Off, but its modules still answer (just used, or woken by unlocking).
@@ -17,12 +19,13 @@ public enum CarPower: String, Codable, Sendable {
 
     public var isOff: Bool { self == .awake || self == .asleep }
     /// The ICCU has the main battery to charge from.
-    public var highVoltageOn: Bool { self == .ready || self == .charging }
+    public var highVoltageOn: Bool { [.ready, .charging, .toppingUp].contains(self) }
 
     public var words: String {
         switch self {
         case .ready: return "READY"
         case .charging: return "Plugged in, charging"
+        case .toppingUp: return "Off, high voltage on"
         case .on: return "On, not READY"
         case .awake: return "Off, still awake"
         case .asleep: return "Off, asleep"
@@ -30,29 +33,46 @@ public enum CarPower: String, Codable, Sendable {
         }
     }
 
-    /// The sensors `init(values:)` reads.
-    public static let sensorIDs = ["hvRelay", "bmsIgnition", "ignition", "ldcInputVolts", "speed"]
+    /// For a car that has stopped answering. One last seen running hasn't been seen to switch off, so for a
+    /// while it may only be the connection.
+    public static func whenSilent(lastSeen: CarPower?, secondsAgo: Double) -> CarPower {
+        if let lastSeen, lastSeen.highVoltageOn, secondsAgo < 15 * 60 { return .unknown }
+        return .asleep
+    }
 
-    /// From one round of readings. READY needs the BMS to say both that the high-voltage relay is closed
-    /// and that the ignition is on (OVMS tells driving from charging the same way), and a second module to
-    /// agree: the gateway's ignition flag, the car moving, or the ICCU seeing the main battery's voltage.
-    /// The gateway's flag alone is no proof, so without the BMS the state is unknown.
+    /// The sensors `init(values:)` reads.
+    public static let sensorIDs = ["hvLive", "charger", "gear", "vcuSpeed", "speed", "rpmFront", "rpmRear", "ignition"]
+
+    /// From one round of readings. Moving, or a drive gear, is READY whatever else is said. Standing in Park,
+    /// READY takes the high voltage on, the ignition on and no charger. The ICCU running is no proof by
+    /// itself: it also runs while plugged in, and by itself to top up the 12 V battery.
     public init(values: [String: Double]) {
-        guard let relay = values["hvRelay"], let bms = values["bmsIgnition"] else {
+        let speeds = [values["vcuSpeed"], values["speed"]].compactMap { $0 }
+        let motors = [values["rpmFront"], values["rpmRear"]].compactMap { $0 }.filter { abs($0) < 25_000 }
+        let moving = speeds.contains { abs($0) >= 1 } || motors.contains { abs($0) >= 50 }
+        let inGear = values["gear"].map { [5, 7].contains(Int($0)) } ?? false
+        if moving || inGear {
+            self = .ready
+            return
+        }
+        let ignition = values["ignition"].map { $0 >= 0.5 }
+        guard let live = values["hvLive"].map({ $0 >= 0.5 }) else {
             self = .unknown
             return
         }
-        let gateway = values["ignition"].map { $0 >= 0.5 }
-        let moving = (values["speed"] ?? 0) > 0
-        switch (relay >= 0.5, bms >= 0.5) {
-        case (true, true):
-            if gateway == false && !moving { self = .unknown; return }
-            let agrees = gateway == true || moving || (values["ldcInputVolts"] ?? 0) > 300
-            self = agrees ? .ready : .unknown
-        case (true, false):
-            self = gateway == true ? .unknown : .charging
-        case (false, let ignition):
-            self = ignition || gateway == true ? .on : .awake
+        guard live else {
+            switch ignition {
+            case true?: self = .on
+            case false?: self = .awake
+            case nil: self = .unknown
+            }
+            return
+        }
+        if values["charger"].map({ $0 >= 0.5 }) == true { self = .charging; return }
+        switch ignition {
+        case true?: self = .ready
+        case false?: self = .toppingUp
+        case nil: self = .unknown
         }
     }
 }
@@ -105,10 +125,14 @@ public struct TwelveVoltSample: Equatable, Sendable {
     public var iccuAt: Date?
     /// The BMS's own reading.
     public var bmsVolts: Double?
-    /// Measured by the adapter at the OBD port.
+    /// Measured by the adapter at the OBD port, corrected when the adapter's error is known.
     public var portVolts: Double?
+    /// `portVolts` has been corrected against the car's own readings. Without that it's no basis for a
+    /// verdict: adapters can be a volt out.
+    public var portCalibrated = false
 
-    public init(at: Date, power: CarPower, iccu: ICCU.Reading? = nil, iccuAt: Date? = nil, bmsVolts: Double? = nil, portVolts: Double? = nil) {
+    public init(at: Date, power: CarPower, iccu: ICCU.Reading? = nil, iccuAt: Date? = nil, bmsVolts: Double? = nil, portVolts: Double? = nil, portCalibrated: Bool = false) {
+        self.portCalibrated = portCalibrated
         self.at = at
         self.iccuAt = iccu == nil ? nil : iccuAt ?? at
         self.power = power
@@ -120,8 +144,27 @@ public struct TwelveVoltSample: Equatable, Sendable {
     /// The car's own reading where there is one, else the adapter's.
     public var volts: Double? { iccu?.batteryVolts ?? bmsVolts ?? portVolts }
 
+    /// `volts` came from the adapter, not the car.
+    public var voltsFromPort: Bool { iccu?.batteryVolts == nil && bmsVolts == nil && portVolts != nil }
+
+    /// "12 V battery: 14.3 V" or "At the OBD port: 13.3 V", by where it came from.
+    static func line(_ samples: [TwelveVoltSample]) -> String? {
+        guard let last = samples.last(where: { $0.volts != nil }) else { return nil }
+        let same = samples.filter { $0.voltsFromPort == last.voltsFromPort }
+        guard let v = TwelveVoltAnalysis.median(same.suffix(15).compactMap(\.volts)) else { return nil }
+        return last.voltsFromPort
+            ? String(format: "At the OBD port: %.1f V (%@).", v, last.portCalibrated ? "corrected" : "not checked against the car")
+            : String(format: "12 V battery: %.1f V.", v)
+    }
+
+    /// `samples` cut wherever `value` is missing, or nothing came in for a while, so a graph never draws
+    /// across a gap.
+    public static func segments(_ samples: [TwelveVoltSample], _ value: (TwelveVoltSample) -> Double?) -> [[(at: Date, value: Double)]] {
+        Gaps.split(samples.map { ($0.at, value($0)) })
+    }
+
     /// From live readings by sensor id. `power` is left to the caller for a silent car.
-    public init(at: Date, values: [String: Double], iccuAt: Date? = nil, portVolts: Double?, power: CarPower? = nil) {
+    public init(at: Date, values: [String: Double], iccuAt: Date? = nil, portVolts: Double?, portCalibrated: Bool = false, power: CarPower? = nil) {
         var r = ICCU.Reading()
         r.ldcTempC = values["ldcTemp"]
         r.ldcVolts = values["ldcVolts"]
@@ -131,12 +174,29 @@ public struct TwelveVoltSample: Equatable, Sendable {
         r.batterySocPercent = values["aux12Soc"]
         r.batteryVolts = values["aux12Volts"]
         r.batteryTempC = values["aux12Temp"]
-        self.init(at: at, power: power ?? CarPower(values: values), iccu: r.isEmpty ? nil : r, iccuAt: iccuAt, bmsVolts: values["bms12Volts"], portVolts: portVolts)
+        self.init(at: at, power: power ?? CarPower(values: values), iccu: r.isEmpty ? nil : r, iccuAt: iccuAt, bmsVolts: values["bms12Volts"] ?? values["vcu12Volts"], portVolts: portVolts, portCalibrated: portCalibrated)
     }
 
     /// The live sensors a sample needs.
     public static let sensorIDs = CarPower.sensorIDs
-        + ["aux12Volts", "aux12Amps", "aux12Soc", "aux12Temp", "ldcVolts", "ldcAmps", "ldcTemp", "carLoad12", "bms12Volts"]
+        + ["aux12Volts", "aux12Amps", "aux12Soc", "aux12Temp", "ldcVolts", "ldcAmps", "ldcTemp", "carLoad12", "bms12Volts", "vcu12Volts"]
+}
+
+/// Cutting readings at their gaps.
+public enum Gaps {
+    public static func split(_ points: [(Date, Double?)], longest: Double = TwelveVoltLimits.maximumGap) -> [[(at: Date, value: Double)]] {
+        var out: [[(at: Date, value: Double)]] = []
+        var current: [(at: Date, value: Double)] = []
+        for (at, value) in points {
+            if let last = current.last, value == nil || at.timeIntervalSince(last.at) > longest {
+                out.append(current)
+                current = []
+            }
+            if let value { current.append((at, value)) }
+        }
+        if !current.isEmpty { out.append(current) }
+        return out
+    }
 }
 
 /// One visit to the car, kept for the trend.
@@ -149,6 +209,8 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
     /// Off long enough for the voltage to mean something; nil when that isn't known.
     public var rested: Bool?
     public var portVolts: Double?
+    /// Nil in snapshots from before the app checked adapters.
+    public var portCalibrated: Bool?
     public var batteryVolts: Double?
     public var batteryAmps: Double?
     public var socPercent: Double?
@@ -166,6 +228,7 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
         power = sample.power
         self.rested = rested
         portVolts = sample.portVolts
+        portCalibrated = sample.portVolts == nil ? nil : sample.portCalibrated
         batteryVolts = sample.iccu?.batteryVolts ?? sample.bmsVolts
         batteryAmps = sample.iccu?.batteryAmps
         socPercent = sample.iccu?.batterySocPercent
@@ -199,7 +262,7 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
 
     /// A low voltage after a proper rest.
     public var isLowAtRest: Bool {
-        guard power.isOff, rested == true, let volts else { return false }
+        guard power.isOff, rested == true, let volts, batteryVolts != nil || portCalibrated == true else { return false }
         return volts <= TwelveVoltLimits.lowVolts
     }
 }
@@ -251,13 +314,20 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         } else if !fresh {
             summary = "The last reading is too old to judge by."
             notChecked.append("No fresh readings from the car or the adapter.")
+        } else if Self.isCharging(Self.iccuTrend(samples), now: now) {
+            // What the ICCU is doing now is plain, whatever state the car is in.
+            judgeCharging(samples, state: state ?? .unknown, now: now, iccuUnsupported: iccuUnsupported)
+            if state != .ready, state != .charging {
+                notChecked.append(state == .toppingUp
+                    ? "READY: the car is off and topping up its 12 V battery by itself."
+                    : "READY: the app can't tell. The ICCU also charges the 12 V battery while plugged in, or to top it up.")
+            }
         } else if let state, state.highVoltageOn {
             judgeCharging(trend, state: state, now: now, iccuUnsupported: iccuUnsupported)
         } else if let state, state.isOff {
             judgeResting(trend, offFor: offFor)
         } else {
-            let volts = Self.median(trend.compactMap(\.volts))
-            if let volts { reasons.append(String(format: "12 V battery at %.1f V.", volts)) }
+            if let line = TwelveVoltSample.line(trend) { reasons.append(line) }
             if state == .on {
                 summary = "The car is on but not READY, so the ICCU isn't expected to charge yet."
                 nextSteps.append("Press the brake and Start until READY shows, then look again.")
@@ -313,16 +383,26 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         return out
     }
 
+    /// Whether the last few of the ICCU's readings clearly show it charging the battery.
+    static func isCharging(_ samples: [TwelveVoltSample], now: Date) -> Bool {
+        typealias L = TwelveVoltLimits
+        guard let last = samples.last, now.timeIntervalSince(last.at) <= L.staleAfter, enough(samples) else { return false }
+        let recent = samples.filter { last.at.timeIntervalSince($0.at) <= 15 }
+        guard let output = median(recent.compactMap { $0.iccu?.ldcVolts }), let amps = median(recent.compactMap { $0.iccu?.batteryAmps }),
+              let ldc = median(recent.compactMap { $0.iccu?.ldcAmps }) else { return false }
+        return L.chargingVolts.contains(output) && amps >= L.nearZeroAmps && ldc >= L.idleAmps
+    }
+
     private mutating func judgeCharging(_ trend: [TwelveVoltSample], state: CarPower, now: Date, iccuUnsupported: Bool) {
         typealias L = TwelveVoltLimits
         let samples = Self.iccuTrend(trend)
         // The BMS can go on answering after the ICCU falls silent: old readings say nothing about now.
         guard let last = samples.last, now.timeIntervalSince(last.at) <= L.staleAfter else {
-            summary = "The car is \(state == .ready ? "READY" : "charging"), but the ICCU's 12 V readings aren't available."
+            summary = "The car is \(state == .ready ? "READY" : state == .charging ? "charging" : "off with its high voltage on"), but the ICCU's 12 V readings aren't available."
             notChecked.append(iccuUnsupported
                 ? "ICCU 12 V data: not available on this car."
                 : "ICCU 12 V data: the module isn't answering. It may be asleep.")
-            if let volts = Self.median(trend.compactMap(\.volts)) { reasons.append(String(format: "12 V system at %.1f V.", volts)) }
+            if let line = TwelveVoltSample.line(trend) { reasons.append(line) }
             return
         }
         guard Self.enough(samples) else {
@@ -373,6 +453,8 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         }
         summary = state == .charging
             ? "The car is plugged in but the 12 V readings don't show clear charging. Check again with the car READY."
+            : state == .toppingUp
+            ? "The car is off with its high voltage on, but the 12 V readings don't show clear charging."
             : "The readings don't clearly show charging or a fault."
         if !L.chargingVolts.contains(output) {
             reasons.append(String(format: "ICCU output isn't in the usual charging range of %.1f–%.1f V.", L.chargingVolts.lowerBound, L.chargingVolts.upperBound))
@@ -424,15 +506,22 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
             notChecked.append("A trend: a few more seconds of readings are needed.")
             return
         }
+        // An adapter's own reading can be a volt out: only one checked against the car says anything.
+        guard samples.last?.voltsFromPort != true || samples.last?.portCalibrated == true else {
+            title = "Voltage not checked yet"
+            summary = "The adapter's own voltage reading hasn't been checked against the car's, and some are a volt out, so the app won't judge the battery by it."
+            if let line = TwelveVoltSample.line(samples) { reasons.append(line) }
+            notChecked.append("The resting voltage. Open this screen once with the car READY and the app learns how far out this adapter is.")
+            return
+        }
         guard volts <= L.aboveResting else {
             summary = "The voltage is too high for a car that's off: something is charging the 12 V battery."
-            reasons.append(String(format: "%.1f V, with no answer from the car.", volts))
+            if let line = TwelveVoltSample.line(samples) { reasons.append(line) }
             notChecked.append("Whether the car is on: its modules aren't answering. Tap Retry with the car READY.")
             return
         }
-        let fromPort = samples.last?.iccu?.batteryVolts == nil && samples.last?.bmsVolts == nil
-        reasons.append(String(format: "%.1f V with the car off%@.", volts, fromPort ? ", measured at the OBD port" : ""))
-        if fromPort { notChecked.append("Accuracy: cheap adapters can read a few tenths of a volt out.") }
+        let fromPort = samples.last?.voltsFromPort == true
+        reasons.append(String(format: "%.1f V with the car off%@.", volts, fromPort ? ", at the OBD port, corrected for this adapter" : ""))
         switch offFor {
         case let t? where t >= L.restedAfter && trend.last?.power == .asleep:
             reasons.append("The car has been off for a few hours, so this is a resting voltage.")
@@ -558,7 +647,16 @@ public struct StartUpTest: Equatable, Sendable {
         }
     }
 
-    public init() {}
+    /// The adapter's readings have been checked against the car's: without that, a low one is no reason to
+    /// refuse, nor evidence of anything.
+    public let calibrated: Bool
+
+    public init(calibrated: Bool = true) {
+        self.calibrated = calibrated
+    }
+
+    /// The lowest voltage, when it can be trusted as evidence.
+    public var evidenceVolts: Double? { calibrated ? lowestVolts : nil }
 
     public mutating func add(at: Date, volts: Double) {
         guard !isOver else { return }
@@ -571,7 +669,7 @@ public struct StartUpTest: Equatable, Sendable {
             guard t >= Self.restingSeconds, points.count >= TwelveVoltLimits.minimumSamples else { return }
             let resting = TwelveVoltAnalysis.median(points.map(\.volts))!
             restingVolts = resting
-            phase = resting < TwelveVoltLimits.flatVolts ? .tooWeak(resting) : .waiting
+            phase = calibrated && resting < TwelveVoltLimits.flatVolts ? .tooWeak(resting) : .waiting
         case .waiting:
             if let restingVolts, volts <= restingVolts - Self.dropVolts {
                 dropAt = at

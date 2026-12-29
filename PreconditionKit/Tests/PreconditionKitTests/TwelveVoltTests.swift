@@ -81,7 +81,7 @@ final class ICCUTests: XCTestCase {
 
     func testTheTwelveVoltGroup() {
         let ids = Set(EGMPSensors.all.filter { $0.group == .twelveVolt }.map(\.id))
-        XCTAssertEqual(ids.count, 11)
+        XCTAssertEqual(ids.count, 12)
         XCTAssertTrue(ids.isSuperset(of: ["obdVoltage", "bms12Volts", "aux12Volts", "carLoad12"]))
         XCTAssertEqual(GenericSensors.sensor("obdVoltage")?.group, .twelveVolt)
         XCTAssertEqual(EGMPSensors.sensors(iccu: ICCU.ldc2025).first { $0.id == "aux12Volts" }?.request.command, "22E101")

@@ -27,7 +27,7 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
             0x7D1: [TroubleCode(code: "C1611", failureType: 0x00, status: 0x09, ecuHeader: 0x7D1, raw: [0x56, 0x11, 0x00])],
         ]
         /// Modules that answer.
-        public var modules: Set<UInt16> = [0x7E4, 0x7E2, 0x7E3, 0x7E5, 0x7A0, 0x770, 0x7B3, 0x7C6, 0x7D1, 0x7D2, 0x7D4, 0x7D0, 0x7C4, 0x780]
+        public var modules: Set<UInt16> = [0x744, 0x7E4, 0x7E2, 0x7E3, 0x7E5, 0x7A0, 0x770, 0x7B3, 0x7C6, 0x7D1, 0x7D2, 0x7D4, 0x7D0, 0x7C4, 0x780]
 
         /// The 12 V side.
         public var aux = Aux()
@@ -66,6 +66,8 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         public var startDip: Double = 1.2
         /// Some clones answer ATRV with "?".
         public var readsPortVoltage = true
+        /// How far out the adapter's own reading is.
+        public var portError: Double = 0
 
         public init() {}
     }
@@ -175,7 +177,7 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         if cmd == "ATRV" {
             let car = car
             guard car.aux.readsPortVoltage else { return "?\r\r>" }
-            return String(format: "%.1fV\r\r>", portVolts(car))
+            return String(format: "%.1fV\r\r>", portVolts(car) + car.aux.portError)
         }
         if cmd.hasPrefix("AT") { return "OK\r\r>" }
 
@@ -294,7 +296,7 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
         case (EGMP.bms, 0x0101):
             var d = [UInt8](repeating: 0, count: 59)
             d[4] = UInt8(min(max(car.socPercent * 2, 0), 200))
-            put16(&d, 5, 25_000) // 250 kW available
+            if car.pluggedIn { put16(&d, 5, 0x2040); put16(&d, 7, 0x0172) } // only given with a charger
             put16(&d, 10, Int((car.packAmps * 10).rounded()) & 0xFFFF)
             put16(&d, 12, Int((car.packVolts * 10).rounded()))
             d[14] = UInt8(bitPattern: Int8(car.batteryTempC + 1))
@@ -310,8 +312,8 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
             d[26] = UInt8(minIndex + 1)
             d[29] = UInt8(((car.aux.batteryVolts - drained(car.aux)) * 10).rounded())
             let ready = isReady(car)
-            d[9] = ready || car.pluggedIn ? 0x01 : 0x00 // high-voltage relay
-            d[50] = ready ? 0x04 : 0x00 // ignition, as the BMS sees it
+            // The inverter sits at the pack's voltage with the relays closed; otherwise it drains away.
+            put16(&d, 51, Int(ready || car.pluggedIn ? car.packVolts - 1 : 139))
             put32(&d, 30, 52_340) // Ah × 10
             put32(&d, 34, 49_870)
             put32(&d, 38, 36_512) // kWh × 10
@@ -368,6 +370,12 @@ public final class FakeOBDAdapter: OBDTransport, @unchecked Sendable {
             let m = motion()
             d[9] = UInt8(m.pedal * 2)
             d[14] = car.drive == .parked ? 0 : 5
+            let speed = UInt16(bitPattern: Int16(m.kmh * 64))
+            d[10] = UInt8(speed & 0xFF)
+            d[11] = UInt8(speed >> 8)
+            let volts = UInt16((car.aux.batteryVolts - drained(car.aux)) / 0.0004883)
+            d[12] = UInt8(volts & 0xFF)
+            d[13] = UInt8(volts >> 8)
             return d
         case (EGMPSensors.cluster, 0xB002):
             var d = [UInt8](repeating: 0, count: 14)

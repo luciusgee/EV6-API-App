@@ -67,8 +67,6 @@ final class OBDService {
     @ObservationIgnored private var loopToken = 0
 
     static let historyLimit = 1500
-    /// No answer from any module for this long, while polling, means the car went to sleep.
-    static let quietAfter: TimeInterval = 5
     /// A charge that resumes after a gap this long is a new session, whatever the car says. Shorter gaps
     /// (the phone locked, the adapter dropped) carry on with the same charge if the car's data agrees.
     static let chargeGap: TimeInterval = 3 * 3600
@@ -128,6 +126,10 @@ final class OBDService {
         supportedPIDs = []
         iccu = nil
         livePaused = false
+        heartbeat?.cancel()
+        heartbeat = nil
+        identified = false
+        answering = false
         adapterVersion = nil
     }
 
@@ -156,6 +158,75 @@ final class OBDService {
     }
 
     // MARK: Connection
+
+    /// A module has answered in the last few seconds: what "Live" means.
+    private(set) var answering = false
+    /// The car was recognised on this connection, so silence is worth waiting out.
+    @ObservationIgnored private var identified = false
+    @ObservationIgnored private var watch = AnswerWatch(startedAt: Date())
+    @ObservationIgnored private var heartbeat: Task<Void, Never>?
+    @ObservationIgnored private var recovering = false
+
+    /// The connection in a word or two, from what's answering now.
+    var statusText: String {
+        switch carState {
+        case .disconnected: return adapterConnected ? "Adapter only" : "Connect"
+        case .connecting: return "Connecting"
+        case .noAnswer: return "Adapter only"
+        case .connected:
+            if answering { return demo != nil ? "Demo" : "Live" }
+            // Asking and hearing nothing, or nothing on screen needs the car just now.
+            return live && watch.state(at: Date()) == .silent ? "Adapter only" : "Connected"
+        }
+    }
+
+    /// Every second while there's an adapter: notices the car falling silent however the loop is getting
+    /// on (one round can take most of a minute if every request times out), and gets it back.
+    private func startHeartbeat(_ elm: ELM327) {
+        heartbeat?.cancel()
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.elm === elm else { return }
+                await self.beat(elm)
+            }
+        }
+    }
+
+    private func beat(_ elm: ELM327) async {
+        let now = Date()
+        let state = watch.state(at: now)
+        if answering != (state == .answering) { answering = state == .answering }
+        // Only while a screen wants the car: asking a parked car for ever would keep it awake.
+        guard !livePaused, !recovering, carState != .connecting, !wanted.isEmpty else { return }
+        if identified, live, state == .silent { carWentQuiet() }
+        if identified, !live { restartIfNeeded() }
+        guard watch.shouldRecover(at: now), identified || carSilent else { return }
+        watch.recovering(at: now)
+        recovering = true
+        defer { recovering = false }
+        do {
+            // An adapter that has restarted itself answers ATRV but no module until it's set up again.
+            try await elm.reinitialise()
+            guard self.elm === elm else { return }
+            if identified {
+                await poller?.retryAll()
+            } else if await hearsCar(elm), self.elm === elm, carState != .connecting {
+                // It was asleep when the adapter connected.
+                carState = .connecting
+                await identify(elm)
+            }
+        } catch {
+            guard self.elm === elm else { return }
+            if demo == nil, !link.isReady { linkLost() }
+        }
+    }
+
+    /// One question, to see if the car is there yet.
+    private func hearsCar(_ elm: ELM327) async -> Bool {
+        if prefs.platform == .egmp, (try? await elm.read(EGMP.bmsMain)) != nil { return true }
+        return (try? await elm.read(OBDRequest(header: OBDRequest.broadcast, service: 0x01, parameter: [0x00]))) != nil
+    }
 
     /// The car itself said nothing, as when it's asleep, rather than the adapter or the link failing. Only
     /// means something while `carState` is `.noAnswer`.
@@ -186,6 +257,8 @@ final class OBDService {
         let elm = ELM327(transport: transport)
         self.elm = elm
         carState = .connecting
+        watch = AnswerWatch(startedAt: Date())
+        startHeartbeat(elm)
         do {
             try await elm.initialise()
             guard self.elm === elm else { return }
@@ -313,6 +386,9 @@ final class OBDService {
             await probeICCU()
             guard self.elm === elm else { return }
         }
+        identified = true
+        watch.answered(at: Date())
+        answering = true
         carState = .connected
         if demo == nil { recoverCharge() }
         restartIfNeeded()
@@ -496,10 +572,13 @@ final class OBDService {
             pollerSensors = sensors
             return
         }
-        guard let elm, carState == .connected, !livePaused else { return }
+        guard let elm, carState == .connected || (identified && carState != .connecting), !livePaused else { return }
         live = true
         ScreenAwake.hold("live")
         let poller = LivePoller(elm: elm, sensors: sensors)
+        self.poller = poller
+        // Nothing was asked while no screen wanted it: that silence doesn't count.
+        watch = AnswerWatch(startedAt: Date())
         pollerSensors = sensors
         loopToken += 1
         let token = loopToken
@@ -507,7 +586,6 @@ final class OBDService {
             var times: [Date] = []
             var applied: [Sensor] = sensors
             var appliedRaw: [OBDRequest]?
-            var lastAnswer = Date()
             while !Task.isCancelled {
                 guard let self, self.loopToken == token else { return }
                 if applied != self.pollerSensors {
@@ -525,24 +603,30 @@ final class OBDService {
                     guard !Task.isCancelled, self.loopToken == token else { return }
                     if appliedRaw != nil, self.rawExtra != nil { self.raw.merge(replies) { $1 } }
                     self.apply(sample)
-                    if sample.values.isEmpty {
-                        if sample.at.timeIntervalSince(lastAnswer) > OBDService.quietAfter { self.carWentQuiet() }
-                    } else {
-                        lastAnswer = sample.at
+                    if !sample.values.isEmpty {
+                        self.watch.answered(at: sample.at)
+                        self.answering = true
                         times.append(sample.at)
-                        if self.quiet {
-                            self.quiet = false
-                            if case .noAnswer = self.carState { self.carState = .connected }
-                        }
+                        self.quiet = false
+                        if case .noAnswer = self.carState { self.carState = .connected }
                     }
                     times = times.filter { sample.at.timeIntervalSince($0) < 3 }
                     self.samplesPerSecond = Double(times.count) / 3
                 } catch {
                     guard !Task.isCancelled, self.loopToken == token else { return }
                     if self.demo == nil && !self.link.isReady { return self.linkLost() }
-                    self.noAnswer(error)
-                    self.stopLive() // also ends a run under way
-                    return
+                    // The car's gone quiet, not the adapter: keep asking.
+                    if !self.identified {
+                        self.noAnswer(error)
+                        self.stopLive() // also ends a run under way
+                        return
+                    }
+                }
+                if self.quiet {
+                    // Ask everything every few seconds, rather than some of it constantly.
+                    try? await Task.sleep(for: .seconds(3))
+                    await poller.retryAll()
+                    continue
                 }
                 // Leave a gap for other requests (trouble codes, identifiers).
                 try? await Task.sleep(for: .milliseconds(30))
@@ -551,6 +635,7 @@ final class OBDService {
     }
 
     @ObservationIgnored private var pollerSensors: [Sensor] = []
+    @ObservationIgnored private var poller: LivePoller?
 
     /// Reads every known request and keeps its raw reply, while the raw data screen is open. Pausing keeps
     /// what was read.
@@ -574,6 +659,7 @@ final class OBDService {
     func stopLive() {
         loop?.cancel()
         loop = nil
+        poller = nil
         loopToken += 1
         live = false
         quiet = false
@@ -586,10 +672,10 @@ final class OBDService {
     /// Every module stopped answering (car switched off or asleep): stop showing old readings as live.
     /// The loop keeps asking and goes back to connected when the car answers again.
     private func carWentQuiet() {
-        guard !quiet, carState == .connected else { return }
+        guard !quiet else { return }
         quiet = true
         carSilent = true
-        carState = .noAnswer("No answer: switch the car on")
+        carState = .noAnswer("No module is answering. Trying again by itself")
         latest = [:]
         // No speed is coming: a run under way can't finish, so stop its clock.
         if case .running? = run?.state { run?.reset() }

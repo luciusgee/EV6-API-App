@@ -42,6 +42,12 @@ final class TwelveVoltMonitor {
     private(set) var silentModules: [String] = []
     private(set) var readingCodes = false
     private(set) var codesError: String?
+    /// How far out this adapter's own reading is, learned from the car's.
+    private(set) var calibration = PortCalibration()
+    @ObservationIgnored private var adapterId: String?
+    /// The last state the car itself gave.
+    @ObservationIgnored private var lastSeen: (at: Date, power: CarPower)?
+    @ObservationIgnored private var calibrationSavedAt: Date?
     /// The adapter keeps answering ATRV with "?".
     private(set) var portUnsupported = false
     @ObservationIgnored private var portRefusals = 0
@@ -116,6 +122,8 @@ final class TwelveVoltMonitor {
         codesError = nil
         portUnsupported = false
         portRefusals = 0
+        lastSeen = nil
+        loadCalibration()
         snapshotIDs = [:]
         offSnapshot = nil
         savedAt = nil
@@ -150,10 +158,56 @@ final class TwelveVoltMonitor {
         var power: CarPower?
         if values.isEmpty {
             // Answering, but nothing about 12 V: not enough to call it asleep.
-            if case .noAnswer = obd.carState, obd.carSilent { power = .asleep } else { power = .unknown }
+            if case .noAnswer = obd.carState, obd.carSilent {
+                power = CarPower.whenSilent(lastSeen: lastSeen?.power, secondsAgo: lastSeen.map { Date().timeIntervalSince($0.at) } ?? 0)
+            } else {
+                power = .unknown
+            }
         }
         guard !values.isEmpty || port != nil else { return judge() }
-        add(TwelveVoltSample(at: Date(), values: values, iccuAt: obd.readAt("ldcAmps"), portVolts: port, power: power))
+        if !values.isEmpty { lastSeen = (Date(), CarPower(values: values)) }
+        if let port { learn(port) }
+        let corrected = port.flatMap(calibration.corrected)
+        add(TwelveVoltSample(
+            at: Date(), values: values, iccuAt: obd.readAt("ldcAmps"), portVolts: corrected ?? port, portCalibrated: corrected != nil, power: power
+        ))
+    }
+
+    // MARK: The adapter's own voltage
+
+    private static let calibrationKey = "portCalibrations"
+
+    private func loadCalibration() {
+        calibration = sessionIsDemo ? obd.demoScenario.calibration : PortCalibration()
+        adapterId = sessionIsDemo ? nil : obd.link.adapterId
+        calibrationSavedAt = nil
+        guard let adapterId, let saved = UserDefaults.standard.dictionary(forKey: Self.calibrationKey)?[adapterId] as? Data,
+              let known = try? JSONDecoder().decode(PortCalibration.self, from: saved) else { return }
+        calibration = known
+    }
+
+    /// Compares one reading of the adapter's with the car's own, when the car's is a few seconds old at most.
+    private func learn(_ port: Double) {
+        let now = Date()
+        let near = obd.fresh(["aux12Volts", "bms12Volts"], within: 3, now: now)
+        guard obd.answering, let car = near["aux12Volts"] ?? near["bms12Volts"] else { return }
+        let before = calibration.words
+        let known = calibration.isKnown
+        calibration.learn(raw: port, car: car, at: now)
+        if !known, calibration.isKnown {
+            // What's on the graph already gets the same correction, so learning it isn't drawn as a jump.
+            for i in samples.indices where !samples[i].portCalibrated {
+                guard let raw = samples[i].portVolts, let v = calibration.corrected(raw) else { continue }
+                samples[i].portVolts = v
+                samples[i].portCalibrated = true
+            }
+        }
+        guard let adapterId, calibration.words != before || now.timeIntervalSince(calibrationSavedAt ?? .distantPast) > 60,
+              let data = try? JSONEncoder().encode(calibration) else { return }
+        calibrationSavedAt = now
+        var all = UserDefaults.standard.dictionary(forKey: Self.calibrationKey) ?? [:]
+        all[adapterId] = data
+        UserDefaults.standard.set(all, forKey: Self.calibrationKey)
     }
 
     private func add(_ sample: TwelveVoltSample) {
@@ -175,14 +229,14 @@ final class TwelveVoltMonitor {
         analysis = TwelveVoltAnalysis(
             samples: samples, now: Date(), offFor: rest.seconds, codes: codes, silentModules: silentModules,
             history: history.filter { !snapshotIDs.values.contains($0.id) },
-            startLowestVolts: startTest?.lowestVolts, iccuUnsupported: iccuUnsupported
+            startLowestVolts: startTest?.evidenceVolts, iccuUnsupported: iccuUnsupported
         )
     }
 
     /// Keeps this visit's snapshots, every quarter of a minute once there's a trend. A visit that couldn't
     /// be judged is replaced once it can be. Never the demo car's.
     private func save(_ sample: TwelveVoltSample, force: Bool = false) {
-        guard !sessionIsDemo, session === obd.elm, let analysis, sample.power != .unknown, samples.count >= 5 else { return }
+        guard !sessionIsDemo, session === obd.elm, let analysis, sample.power != .unknown || analysis.verdict != .cantTell, samples.count >= 5 else { return }
         guard force || Date().timeIntervalSince(savedAt ?? .distantPast) >= 15 else { return }
         let judged = analysis.verdict != .cantTell
         let unjudgedKey = sample.power.rawValue
@@ -204,7 +258,7 @@ final class TwelveVoltMonitor {
 
     /// Adds a start-up test's lowest voltage to the visit it was measured on, leaving its verdict alone.
     private func saveStartLowest() {
-        guard !sessionIsDemo, let lowest = startTest?.lowestVolts, let id = offSnapshot,
+        guard !sessionIsDemo, let lowest = startTest?.evidenceVolts, let id = offSnapshot,
               var snapshot = store.snapshots.first(where: { $0.id == id }) else { return }
         snapshot.startLowestVolts = lowest
         store.upsert(snapshot)
@@ -222,7 +276,7 @@ final class TwelveVoltMonitor {
             let found = try await Diagnostics(elm: elm).scanCodes(Diagnostics.twelveVoltModules)
             guard session === elm else { return }
             codes = found.flatMap(\.codes)
-            silentModules = Diagnostics.twelveVoltModules.filter { ecu in !found.contains { $0.ecu == ecu && !$0.unreadable } }.map(\.name)
+            silentModules = Diagnostics.missing(from: found, asked: Diagnostics.twelveVoltModules)
         } catch {
             guard session === elm else { return }
             codesError = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription
@@ -242,7 +296,7 @@ final class TwelveVoltMonitor {
     func beginStartTest() {
         guard let elm = obd.elm, session === elm, testLoop == nil else { return }
         if let sample = latest, sample.power.isOff { save(sample, force: true) }
-        startTest = StartUpTest()
+        startTest = StartUpTest(calibrated: calibration.isKnown)
         obd.pauseLive()
         ScreenAwake.hold("start-test")
         testLoop = Task { [weak self] in
@@ -254,7 +308,7 @@ final class TwelveVoltMonitor {
                 guard let self, self.obd.elm === elm, let test = self.startTest, !test.isOver else { break }
                 if let volts = (try? await elm.readVoltage())?.value {
                     guard !Task.isCancelled else { break }
-                    self.startTest?.add(at: Date(), volts: volts)
+                    self.startTest?.add(at: Date(), volts: self.calibration.corrected(volts) ?? volts)
                 } else {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
@@ -276,7 +330,7 @@ final class TwelveVoltMonitor {
     /// Reads just the two pages that say READY.
     private static func isReady(_ elm: ELM327) async -> Bool {
         guard (try? await elm.initialiseIfNeeded()) != nil else { return false }
-        let sensors = EGMPSensors.all.filter { ["hvRelay", "bmsIgnition", "ignition"].contains($0.id) }
+        let sensors = EGMPSensors.all.filter { ["hvLive", "charger", "ignition"].contains($0.id) }
         var values: [String: Double] = [:]
         for request in LivePoller.requests(for: sensors) {
             guard let data = try? await elm.read(request) else { return false }

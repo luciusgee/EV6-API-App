@@ -7,7 +7,7 @@ enum TwelveVoltPDF {
     static let caveat = "Read over the OBD port with a consumer adapter. Figures marked as from the car are what its own modules reported; the voltage at the OBD port was measured by the adapter and can be a few tenths of a volt out. The verdict is this app's interpretation, using rules of thumb rather than the manufacturer's limits. It isn't a diagnosis. " + TwelveVoltAnalysis.loadTestNote
 
     static func make(
-        analysis: TwelveVoltAnalysis?, sample: TwelveVoltSample?, iccu: ICCU.Availability?, samples: [TwelveVoltSample], startTest: StartUpTest?,
+        analysis: TwelveVoltAnalysis?, sample: TwelveVoltSample?, calibration: PortCalibration, iccu: ICCU.Availability?, samples: [TwelveVoltSample], startTest: StartUpTest?,
         codes: [TroubleCode]?, silentModules: [String], history: [TwelveVoltSnapshot], car: String, vin: String?, odometerKm: Double?, miles: Bool, demo: Bool
     ) -> URL? {
         var first: [AnyView] = [AnyView(CarCard(car: car, vin: vin, odometer: odometerKm.map { DisplayText.distance(km: $0, miles: miles) }))]
@@ -15,7 +15,7 @@ enum TwelveVoltPDF {
             first.append(AnyView(Card("The app's interpretation") { TwelveVoltVerdictCard(analysis: analysis) }))
         }
         var details: [AnyView] = []
-        if let sample { details.append(AnyView(Card("Readings") { TwelveVoltFigures(sample: sample, iccu: iccu) })) }
+        if let sample { details.append(AnyView(Card("Readings") { TwelveVoltFigures(sample: sample, iccu: iccu, calibration: calibration) })) }
         if samples.count > 2 { details.append(AnyView(Card("Voltage and current") { TwelveVoltTrend(samples: samples) })) }
         details.append(AnyView(CodesCard(codes: codes, silent: silentModules)))
         if let startTest, startTest.points.count > 2 {
@@ -52,11 +52,12 @@ private struct CodesCard: View {
     let silent: [String]
 
     var body: some View {
-        Card("Trouble codes (ICCU, battery and vehicle control)") {
+        Card("Trouble codes (12 V and charging modules)") {
             VStack(alignment: .leading, spacing: 6) {
                 if let codes {
-                    if codes.isEmpty { Text(silent.isEmpty ? "None reported." : "None reported by the modules that answered.") }
-                    if !silent.isEmpty { Text("No answer from: " + silent.joined(separator: ", ")) }
+                    Text("Asked: " + Diagnostics.twelveVoltModules.map(\.name).joined(separator: ", ")).foregroundStyle(.secondary)
+                    if codes.isEmpty { Text(silent.isEmpty ? "None reported." : "No codes from the modules that answered.") }
+                    if !silent.isEmpty { Text("Not checked (no answer): " + silent.joined(separator: ", ")) }
                     ForEach(codes) { code in
                         Text("\(code.displayCode) · \(code.meaning ?? "meaning unknown") · \(code.activityText) · \(ECU.named(code.ecuHeader).name)")
                     }
@@ -109,7 +110,7 @@ struct TwelveVoltReportSheet: View {
     private func make() {
         let vin = prefs.vin.map { fullVIN ? $0 : VIN.masked($0) }
         pdf = TwelveVoltPDF.make(
-            analysis: monitor.latest == nil ? nil : monitor.analysis, sample: monitor.latest, iccu: obd.iccu, samples: monitor.samples,
+            analysis: monitor.latest == nil ? nil : monitor.analysis, sample: monitor.latest, calibration: monitor.calibration, iccu: obd.iccu, samples: monitor.samples,
             startTest: monitor.startTest, codes: monitor.codes, silentModules: monitor.silentModules, history: monitor.history, car: prefs.model.fullName, vin: vin,
             odometerKm: obd.latest["odometer"] ?? monitor.history.last { $0.odometerKm != nil }?.odometerKm,
             miles: prefs.useMiles, demo: obd.demo != nil

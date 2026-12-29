@@ -128,7 +128,7 @@ struct ConnectionButton: View {
 
     private var tint: Color {
         switch obd.carState {
-        case .connected: return .green
+        case .connected: return obd.statusText == "Adapter only" ? .orange : .green
         case .connecting: return .yellow
         case .noAnswer: return .orange
         case .disconnected: return obd.adapterConnected ? .yellow : .gray
@@ -141,7 +141,7 @@ struct ConnectionButton: View {
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(tint).frame(width: 8, height: 8)
-                Text(obd.demo != nil ? "Demo" : obd.carState == .connected ? "Live" : obd.adapterConnected ? "Adapter" : "Connect")
+                Text(obd.statusText)
                     .font(.subheadline.weight(.semibold))
             }
             .padding(.horizontal, 10)
@@ -149,7 +149,7 @@ struct ConnectionButton: View {
             .background(tint.opacity(0.18), in: Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Connection: \(obd.carText)")
+        .accessibilityLabel("Connection: \(obd.statusText)")
         .sheet(isPresented: $showing) {
             ConnectionSheet()
         }

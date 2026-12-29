@@ -17,8 +17,8 @@ final class TwelveVoltAnalysisTests: XCTestCase {
     }
 
     /// One sample a second, ending at t0.
-    private func run(_ seconds: Int, _ power: CarPower, _ make: (Int) -> ICCU.Reading?, port: Double? = nil) -> [TwelveVoltSample] {
-        (0...seconds).map { TwelveVoltSample(at: t0.addingTimeInterval(Double($0 - seconds)), power: power, iccu: make($0), portVolts: port) }
+    private func run(_ seconds: Int, _ power: CarPower, _ make: (Int) -> ICCU.Reading?, port: Double? = nil, checked: Bool = true) -> [TwelveVoltSample] {
+        (0...seconds).map { TwelveVoltSample(at: t0.addingTimeInterval(Double($0 - seconds)), power: power, iccu: make($0), portVolts: port, portCalibrated: checked) }
     }
 
     private func judge(_ s: [TwelveVoltSample], offFor: Double? = nil, history: [TwelveVoltSnapshot] = [], codes: [TroubleCode]? = [], startLowest: Double? = nil) -> TwelveVoltAnalysis {
@@ -140,7 +140,7 @@ final class TwelveVoltAnalysisTests: XCTestCase {
     // MARK: Suspect
 
     private func visit(_ daysAgo: Double, _ power: CarPower, _ volts: Double, rested: Bool? = true, _ verdict: Verdict) -> TwelveVoltSnapshot {
-        TwelveVoltSnapshot(date: t0.addingTimeInterval(-daysAgo * 86400), car: "x", sample: TwelveVoltSample(at: t0, power: power, portVolts: volts), rested: rested, verdict: verdict)
+        TwelveVoltSnapshot(date: t0.addingTimeInterval(-daysAgo * 86400), car: "x", sample: TwelveVoltSample(at: t0, power: power, portVolts: volts, portCalibrated: true), rested: rested, verdict: verdict)
     }
 
     func testSuspectNeedsRepeatedLowsDespiteCharging() {
@@ -189,22 +189,27 @@ final class TwelveVoltAnalysisTests: XCTestCase {
 
     // MARK: READY
 
-    func testREADYNeedsTwoSources() {
-        func power(_ relay: Double?, _ bms: Double?, _ gateway: Double? = nil, input: Double? = nil, speed: Double? = nil) -> CarPower {
-            var v: [String: Double] = [:]
-            v["hvRelay"] = relay; v["bmsIgnition"] = bms; v["ignition"] = gateway; v["ldcInputVolts"] = input; v["speed"] = speed
-            return CarPower(values: v)
-        }
-        XCTAssertEqual(power(1, 1, 1), .ready)
-        XCTAssertEqual(power(1, 1, 1, input: 7), .ready, "a dead ICCU input doesn't hide READY")
-        XCTAssertEqual(power(1, 1, input: 700), .ready)
-        XCTAssertEqual(power(1, 1), .unknown)
-        XCTAssertEqual(power(1, 1, 0), .unknown, "they disagree")
-        XCTAssertEqual(power(1, 0, 0), .charging)
-        XCTAssertEqual(power(0, 1, 1), .on)
-        XCTAssertEqual(power(0, 0, 1), .on)
-        XCTAssertEqual(power(0, 0, 0), .awake)
-        XCTAssertEqual(power(nil, nil, 1, input: 700), .unknown, "the gateway's flag alone is no proof")
+    private func power(_ v: [String: Double]) -> CarPower { CarPower(values: v) }
+
+    func testREADYFromMovementGearOrParkWithThePowerOn() {
+        XCTAssertEqual(power(["vcuSpeed": 58]), .ready)
+        XCTAssertEqual(power(["speed": 30, "ignition": 0, "hvLive": 0]), .ready, "moving beats everything")
+        XCTAssertEqual(power(["rpmRear": 3608]), .ready)
+        XCTAssertEqual(power(["gear": 5, "speed": 0]), .ready, "in D at the lights")
+        XCTAssertEqual(power(["gear": 7]), .ready)
+        XCTAssertEqual(power(["gear": 0, "speed": 0, "hvLive": 1, "charger": 0, "ignition": 1]), .ready)
+        XCTAssertEqual(power(["rpmRear": 32767]), .unknown, "a garbled reply isn't movement")
+    }
+
+    func testAnActiveICCUIsNoProofOfREADY() {
+        let iccu = ["ldcInputVolts": 722.0, "ldcVolts": 14.4, "ldcAmps": 16]
+        XCTAssertEqual(power(iccu), .unknown)
+        XCTAssertEqual(power(iccu.merging(["hvLive": 1, "charger": 1, "ignition": 0, "gear": 0]) { $1 }), .charging)
+        XCTAssertEqual(power(iccu.merging(["hvLive": 1, "charger": 0, "ignition": 0, "gear": 0]) { $1 }), .toppingUp)
+        XCTAssertEqual(power(iccu.merging(["hvLive": 1, "charger": 0]) { $1 }), .unknown, "no ignition flag on some newer cars")
+        XCTAssertEqual(power(["hvLive": 0, "ignition": 1, "gear": 0]), .on)
+        XCTAssertEqual(power(["hvLive": 0, "ignition": 0]), .awake)
+        XCTAssertEqual(power(["ignition": 1]), .unknown, "the gateway's flag alone is no proof")
     }
 
     // MARK: ATRV
@@ -245,13 +250,16 @@ final class TwelveVoltAnalysisTests: XCTestCase {
             if case .available(let r) = availability { request = r }
             let sensors = EGMPSensors.sensors(iccu: request).filter { TwelveVoltSample.sensorIDs.contains($0.id) }
             var samples: [TwelveVoltSample] = []
+            var calibration = scenario.calibration
             for _ in 0...70 {
                 var values: [String: Double] = [:]
                 for r in LivePoller.requests(for: sensors) {
                     if let d = try? await elm.read(r) { values.merge(Sensor.decode(sensors, request: r, data: d)) { $1 } }
                 }
                 let port = try await elm.readVoltage().value
-                samples.append(TwelveVoltSample(at: clock.now(), values: values, portVolts: port, power: values.isEmpty ? .asleep : nil))
+                if let port, let car = values["aux12Volts"] { calibration.learn(raw: port, car: car, at: clock.now()) }
+                let corrected = port.flatMap(calibration.corrected)
+                samples.append(TwelveVoltSample(at: clock.now(), values: values, portVolts: corrected ?? port, portCalibrated: corrected != nil, power: values.isEmpty ? .asleep : nil))
                 clock.advance(1)
             }
             let a = TwelveVoltAnalysis(samples: samples, now: clock.now(), offFor: scenario.offFor, codes: [], history: scenario.history(now: t0, car: "demo"))

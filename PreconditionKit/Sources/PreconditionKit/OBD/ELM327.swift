@@ -107,12 +107,35 @@ public actor ELM327 {
             // An adapter with an odd name for itself: the pauses will have done it.
             owedReply = false
         }
+        let asked = Date()
         do {
-            return try await transport.exchange(command)
-        } catch OBDError.timeout {
-            owedReply = true
-            throw OBDError.timeout
+            let reply = try await transport.exchange(command)
+            note(command, reply, asked)
+            return reply
+        } catch {
+            note(command, "(\((error as? OBDError)?.description ?? "failed"))", asked)
+            if error as? OBDError == .timeout { owedReply = true }
+            throw error
         }
+    }
+
+    /// One command and what came back, exactly.
+    public struct Exchange: Codable, Equatable, Sendable {
+        public var at: Date
+        public var command: String
+        public var reply: String
+        public var milliseconds: Int
+    }
+
+    /// The last few hundred, for finding out why a car stopped answering. Any VIN is left out.
+    public private(set) var log: [Exchange] = []
+    static let logLimit = 400
+
+    private func note(_ command: String, _ reply: String, _ asked: Date) {
+        let secret = command.hasPrefix("0902") || command.hasPrefix("22F190")
+        let text = secret ? "(VIN left out)" : String(Self.lines(reply).joined(separator: " | ").prefix(400))
+        log.append(Exchange(at: asked, command: command, reply: text, milliseconds: Int(Date().timeIntervalSince(asked) * 1000)))
+        if log.count > Self.logLimit { log.removeFirst(log.count - Self.logLimit) }
     }
 
     public static let setup = ["ATZ", "ATE0", "ATL0", "ATS1", "ATH1", "ATSP6", "ATAT1", "ATCAF1"]

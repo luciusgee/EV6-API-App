@@ -75,6 +75,7 @@ struct TwelveVoltCard: View {
 
     private var headline: String {
         guard let sample = monitor.latest, let v = sample.volts else { return "12 V battery" }
+        if sample.voltsFromPort { return String(format: "%.1f V at the OBD port", v) }
         var parts = [String(format: "12 V: %.1f V", v)]
         if let soc = sample.iccu?.batterySocPercent { parts.append(String(format: "%.0f%%", soc)) }
         if let a = sample.iccu?.batteryAmps { parts.append(a > 0.5 ? "charging" : a < -0.5 ? "draining" : "steady") }
@@ -84,7 +85,7 @@ struct TwelveVoltCard: View {
     private var detail: String {
         if monitor.latest != nil, let analysis = monitor.analysis { return analysis.title }
         if let last = monitor.history.last, obd.demo == nil {
-            return "Last read \(volts(last.volts)), \(DisplayText.age(of: last.date, now: Date()))"
+            return "Last read \(volts(last.volts))\(last.batteryVolts == nil ? " at the OBD port" : ""), \(DisplayText.age(of: last.date, now: Date()))"
         }
         return obd.adapterConnected ? "Reading…" : "Connect the adapter to check it, even if the car won't start"
     }
@@ -120,7 +121,7 @@ struct TwelveVoltView: View {
                     if monitor.latest?.power == .asleep { restQuestion }
                 }
                 if obd.adapterConnected {
-                    Card("Now") { TwelveVoltFigures(sample: monitor.latest, iccu: obd.iccu, portUnsupported: monitor.portUnsupported) }
+                    Card("Now") { TwelveVoltFigures(sample: monitor.latest, iccu: obd.iccu, portUnsupported: monitor.portUnsupported, calibration: monitor.calibration) }
                 }
                 if let reading = monitor.latest?.iccu {
                     Card("Where the power goes") { TwelveVoltFlow(reading: reading) }
@@ -176,6 +177,8 @@ struct TwelveVoltView: View {
         }
     }
 
+    private static let asked = Diagnostics.twelveVoltModules.map(\.name).joined(separator: ", ")
+
     private var restQuestion: some View {
         @Bindable var monitor = monitor
         return Card("How long has the car been off?") {
@@ -194,10 +197,11 @@ struct TwelveVoltView: View {
         if let list = monitor.codes {
             let related = list.filter(\.concernsTwelveVolt)
             if related.isEmpty {
-                Text(monitor.silentModules.isEmpty ? "None in the ICCU, battery and vehicle control modules." : "None in the modules that answered.").font(.subheadline)
+                Text(monitor.silentModules.isEmpty ? "None. Every module asked gave its codes: \(Self.asked)." : "No codes from the modules that answered, but not every module did.")
+                    .font(.subheadline)
             }
             if !monitor.silentModules.isEmpty {
-                Label("No answer from: " + monitor.silentModules.joined(separator: ", "), systemImage: "questionmark.circle")
+                Label("Not checked: " + monitor.silentModules.joined(separator: ", "), systemImage: "questionmark.circle")
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
@@ -209,7 +213,7 @@ struct TwelveVoltView: View {
                 }
             }
         } else {
-            Text("Reads the ICCU, battery and vehicle control modules only. Nothing is changed or cleared.")
+            Text("Reads only: \(Self.asked). Nothing is changed or cleared.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -266,6 +270,7 @@ struct TwelveVoltFigures: View {
     let sample: TwelveVoltSample?
     var iccu: ICCU.Availability?
     var portUnsupported = false
+    var calibration: PortCalibration?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -290,6 +295,7 @@ struct TwelveVoltFigures: View {
                 note("This adapter can't measure the voltage at the OBD port.")
             } else {
                 row("At the OBD port", volts(sample?.portVolts))
+                if let calibration, sample?.portVolts != nil { note(calibration.words + ".") }
             }
         }
     }
@@ -357,18 +363,22 @@ struct TwelveVoltTrend: View {
     let samples: [TwelveVoltSample]
 
     private struct Point: Identifiable {
-        let id: Int
+        let id: String
         let at: Date
         let value: Double
-        let series: String
+        let source: String
+        /// The unbroken stretch it belongs to: each is its own line, so none crosses a gap.
+        let stretch: String
     }
 
-    /// At most about 300 points a line.
-    private func points(_ series: String, _ value: (TwelveVoltSample) -> Double?) -> [Point] {
+    /// At most about 300 points a source, keeping the ends of every stretch.
+    private func points(_ source: String, _ value: (TwelveVoltSample) -> Double?) -> [Point] {
         let step = max(1, samples.count / 300)
-        return samples.enumerated().compactMap { i, s in
-            guard i % step == 0 || i == samples.count - 1, let v = value(s) else { return nil }
-            return Point(id: i, at: s.at, value: v, series: series)
+        return TwelveVoltSample.segments(samples, value).enumerated().flatMap { n, stretch in
+            stretch.enumerated().compactMap { i, p in
+                guard i % step == 0 || i == stretch.count - 1 else { return nil }
+                return Point(id: "\(source)-\(n)-\(i)", at: p.at, value: p.value, source: source, stretch: "\(source)-\(n)")
+            }
         }
     }
 
@@ -389,18 +399,19 @@ struct TwelveVoltTrend: View {
                 Chart {
                     RuleMark(y: .value("Zero", 0)).foregroundStyle(Color.primary.opacity(0.3))
                     ForEach(current) { p in
-                        LineMark(x: .value("Time", p.at), y: .value("A", p.value)).foregroundStyle(.orange)
+                        LineMark(x: .value("Time", p.at), y: .value("A", p.value), series: .value("Stretch", p.stretch)).foregroundStyle(.orange)
                     }
                 }
                 .chartYAxisLabel("A into the battery")
                 .frame(height: 110)
             }
+            Text("A break in a line means nothing was read then.").font(.caption2).foregroundStyle(.secondary)
         }
     }
 
     private func line(_ p: Point) -> some ChartContent {
-        LineMark(x: .value("Time", p.at), y: .value("Volts", p.value), series: .value("Source", p.series))
-            .foregroundStyle(by: .value("Source", p.series))
+        LineMark(x: .value("Time", p.at), y: .value("Volts", p.value), series: .value("Stretch", p.stretch))
+            .foregroundStyle(by: .value("Source", p.source))
     }
 }
 
@@ -442,6 +453,7 @@ struct TwelveVoltHistory: View {
 
     private func detail(_ s: TwelveVoltSnapshot) -> String {
         var parts = [s.power.words]
+        if s.batteryVolts == nil, s.portVolts != nil { parts.append(s.portCalibrated == true ? "at the OBD port, corrected" : "at the OBD port, not checked") }
         if s.power.isOff { parts.append(s.rested == true ? "rested" : "not known to be rested") }
         if let a = s.batteryAmps { parts.append(amps(a, signed: true)) }
         if let soc = s.socPercent { parts.append(String(format: "%.0f%%", soc)) }
@@ -496,7 +508,7 @@ private struct StartUpTestSection: View {
         switch test.phase {
         case .resting: return "Measuring the resting voltage. Leave the car alone."
         case .tooWeak(let v): return String(format: "%.1f V is too low to test. Charge the battery first rather than trying to start it repeatedly.", v)
-        case .waiting: return "Now press the brake and Start."
+        case .waiting: return "Now press the brake and Start." + (test.calibrated ? "" : " This adapter hasn't been checked against the car yet, so take the figures as rough.")
         case .starting: return "Starting… waiting for READY."
         case .settling: return "READY. Watching the voltage for a minute."
         case .noStart: return "No start seen. Begin again when you're ready."

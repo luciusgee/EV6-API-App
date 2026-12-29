@@ -20,7 +20,9 @@ public struct ECU: Identifiable, Hashable, Sendable {
         ECU(0x7E2, "Vehicle control unit (VCU)"),
         ECU(0x7E3, "Motor control (MCU)"),
         ECU(0x7E5, "ICCU / on-board charger"),
-        ECU(0x7E6, "Charging control"),
+        ECU(0x744, "Charging management (VCMS)"),
+        // Answers on these cars, but what it is isn't established.
+        ECU(0x7E6, "Unidentified module (0x7E6)"),
         ECU(0x7E0, "Powertrain"),
         ECU(0x7E1, "Front motor control"),
         ECU(0x7A0, "Body control (BCM)"),
@@ -43,6 +45,9 @@ public struct ECU: Identifiable, Hashable, Sendable {
     /// Brakes and stability, and power steering: asked gently, with pauses, as warnings on the dash have
     /// followed scans of these on some cars.
     public var needsGentleScan: Bool { header == 0x7D1 || header == 0x7D4 }
+
+    /// Vehicle charging management system.
+    public static let vcms: UInt16 = 0x744
 
     public static func named(_ header: UInt16) -> ECU {
         egmp.first { $0.header == header } ?? ECU(header, String(format: "Module 0x%03X", header))
@@ -141,7 +146,7 @@ public struct TroubleCode: Identifiable, Hashable, Codable, Sendable {
 
     /// Bears on the 12 V battery or its charger.
     public var concernsTwelveVolt: Bool {
-        isICCURecallCode || ["P0562", "P0563", "P0A94", "U3003"].contains(code) || ecuHeader == ICCU.header
+        isICCURecallCode || ["P0562", "P0563", "P0A94", "U3003"].contains(code) || ecuHeader == ICCU.header || ecuHeader == ECU.vcms
     }
 
     /// A short list of codes E-GMP owners actually meet, plus the generic ones every car shares.
@@ -275,6 +280,11 @@ public struct Diagnostics: Sendable {
         public var unreadable: Bool
     }
 
+    /// The names of the modules asked that gave no codes to go by, silent or refusing.
+    public static func missing(from found: [ModuleCodes], asked: [ECU]) -> [String] {
+        asked.filter { ecu in !found.contains { $0.ecu == ecu && !$0.unreadable } }.map(\.name)
+    }
+
     /// Reads the codes of every module that answers, one request each. Throws when none answers.
     public func scanCodes(_ candidates: [ECU] = ECU.egmp, progress: @Sendable (Int, Int) async -> Void = { _, _ in }) async throws -> [ModuleCodes] {
         try await elm.initialiseIfNeeded()
@@ -338,7 +348,7 @@ public struct Diagnostics: Sendable {
     }
 
     /// The modules behind the 12 V battery and charging.
-    public static let twelveVoltModules: [ECU] = [ICCU.header, EGMP.bms, EGMPSensors.vcu].map(ECU.named)
+    public static let twelveVoltModules: [ECU] = [ICCU.header, ECU.vcms, EGMP.bms, EGMPSensors.vcu].map(ECU.named)
 
     /// Clears one module's codes (UDS 14 FFFFFF).
     public func clear(_ ecu: ECU) async throws {

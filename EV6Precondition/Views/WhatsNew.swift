@@ -23,6 +23,13 @@ enum WhatsNew {
     }
 
     static let releases: [Release] = [
+        Release(number: 5, title: "Fixed on a real drive", items: [
+            Item("car.fill", "READY when you're driving", "The first version looked at flags these cars never set. READY now comes from the gear, movement, and the high-voltage system. If the car is clearly charging its 12 V battery, the app says so even when it can't tell READY."),
+            Item("dial.low", "Your adapter, corrected", "Adapters can read a volt out. The app compares yours with the car's own figures, corrects it, and won't call a battery low or flat until it has."),
+            Item("arrow.triangle.2.circlepath", "Gets the car back by itself", "If the modules stop answering, the status says Adapter only, and the app sets the adapter up again without you reconnecting."),
+            Item("exclamationmark.triangle", "Charging management codes", "The VCMS module is now read, and any module that didn't answer is named rather than counted as clear."),
+            Item("chart.xyaxis.line", "Honest graphs", "Lines break where nothing was read."),
+        ]),
         Release(number: 4, title: "The 12 V battery, explained", items: [
             Item("minus.plus.batteryblock.fill", "Is it charging?", "A new 12 V card and screen show whether the car is charging its 12 V battery, how the battery looks, the numbers behind the verdict and what couldn't be checked."),
             Item("powerplug", "Works when the car won't start", "The adapter's own voltage reading shows even with the car asleep, and a guided start-up test records how far the voltage drops."),

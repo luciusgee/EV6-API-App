@@ -36,7 +36,7 @@ public enum CarPower: String, Codable, Sendable {
     /// For a car that has stopped answering. One last seen running hasn't been seen to switch off, so for a
     /// while it may only be the connection.
     public static func whenSilent(lastSeen: CarPower?, secondsAgo: Double) -> CarPower {
-        if let lastSeen, lastSeen.highVoltageOn, secondsAgo < 15 * 60 { return .unknown }
+        if let lastSeen, lastSeen.highVoltageOn, secondsAgo < 2 * 3600 { return .unknown }
         return .asleep
     }
 
@@ -112,6 +112,8 @@ public enum TwelveVoltLimits {
     public static let minimumSeconds = 4.0
     /// Readings further apart than this don't belong to one trend, s.
     public static let maximumGap = 15.0
+    /// A reading this recent says what's happening now, whatever else has changed, s.
+    public static let nowWithin = 6.0
     /// Older than this isn't "now", s.
     public static let staleAfter = 20.0
 }
@@ -127,9 +129,11 @@ public struct TwelveVoltSample: Equatable, Sendable {
     public var bmsVolts: Double?
     /// Measured by the adapter at the OBD port, corrected when the adapter's error is known.
     public var portVolts: Double?
-    /// `portVolts` has been corrected against the car's own readings. Without that it's no basis for a
-    /// verdict: adapters can be a volt out.
+    /// `portVolts` has been corrected against the car's own readings, and the adapter seen to follow them.
+    /// Without that it's no basis for a verdict: adapters can be a volt out, or stuck.
     public var portCalibrated = false
+    /// Corrected, but not yet proven.
+    public var portCorrected = false
 
     public init(at: Date, power: CarPower, iccu: ICCU.Reading? = nil, iccuAt: Date? = nil, bmsVolts: Double? = nil, portVolts: Double? = nil, portCalibrated: Bool = false) {
         self.portCalibrated = portCalibrated
@@ -153,7 +157,7 @@ public struct TwelveVoltSample: Equatable, Sendable {
         let same = samples.filter { $0.voltsFromPort == last.voltsFromPort }
         guard let v = TwelveVoltAnalysis.median(same.suffix(15).compactMap(\.volts)) else { return nil }
         return last.voltsFromPort
-            ? String(format: "At the OBD port: %.1f V (%@).", v, last.portCalibrated ? "corrected" : "not checked against the car")
+            ? String(format: "At the OBD port: %.1f V (%@).", v, last.portCalibrated ? "corrected" : last.portCorrected ? "corrected, not yet proven" : "not checked against the car")
             : String(format: "12 V battery: %.1f V.", v)
     }
 
@@ -386,7 +390,7 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
     /// Whether the last few of the ICCU's readings clearly show it charging the battery.
     static func isCharging(_ samples: [TwelveVoltSample], now: Date) -> Bool {
         typealias L = TwelveVoltLimits
-        guard let last = samples.last, now.timeIntervalSince(last.at) <= L.staleAfter, enough(samples) else { return false }
+        guard let last = samples.last, now.timeIntervalSince(last.at) <= L.nowWithin, enough(samples) else { return false }
         let recent = samples.filter { last.at.timeIntervalSince($0.at) <= 15 }
         guard let output = median(recent.compactMap { $0.iccu?.ldcVolts }), let amps = median(recent.compactMap { $0.iccu?.batteryAmps }),
               let ldc = median(recent.compactMap { $0.iccu?.ldcAmps }) else { return false }
@@ -562,7 +566,7 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         for s in recent where s.isLowAtRest && s.date.timeIntervalSince(lows.last?.date ?? .distantPast) >= L.separateVisits { lows.append(s) }
         let chargesNormally = verdict == .chargingNormally || verdict == .toppedUp
             || recent.contains { $0.verdict == .chargingNormally || $0.verdict == .toppedUp }
-        let deep = [startLowestVolts].compactMap { $0 }.min() ?? recent.last { $0.startLowestVolts != nil }?.startLowestVolts
+        let deep = [startLowestVolts].compactMap { $0 }.min() ?? recent.last { $0.startLowestVolts != nil && $0.portCalibrated == true }?.startLowestVolts
         let deepDrop = deep.map { $0 < L.deepDropVolts } ?? false
         guard lows.count >= L.repeatedLows || deepDrop else { return }
         if lows.count >= L.repeatedLows {

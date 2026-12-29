@@ -47,6 +47,7 @@ final class TwelveVoltMonitor {
     @ObservationIgnored private var adapterId: String?
     /// The last state the car itself gave.
     @ObservationIgnored private var lastSeen: (at: Date, power: CarPower)?
+    @ObservationIgnored private var lastSeenDemo = false
     @ObservationIgnored private var calibrationSavedAt: Date?
     /// The adapter keeps answering ATRV with "?".
     private(set) var portUnsupported = false
@@ -122,7 +123,9 @@ final class TwelveVoltMonitor {
         codesError = nil
         portUnsupported = false
         portRefusals = 0
-        lastSeen = nil
+        // A dropped connection mid-drive doesn't mean the car went to sleep.
+        if sessionIsDemo || lastSeenDemo { lastSeen = nil }
+        lastSeenDemo = sessionIsDemo
         loadCalibration()
         snapshotIDs = [:]
         offSnapshot = nil
@@ -165,12 +168,20 @@ final class TwelveVoltMonitor {
             }
         }
         guard !values.isEmpty || port != nil else { return judge() }
-        if !values.isEmpty { lastSeen = (Date(), CarPower(values: values)) }
-        if let port { learn(port) }
+        let state = CarPower(values: values)
+        if state != .unknown { lastSeen = (Date(), state) }
+        if let port {
+            calibration.observe(port)
+            learn(port)
+            obd.notePortVolts(port)
+        }
         let corrected = port.flatMap(calibration.corrected)
-        add(TwelveVoltSample(
-            at: Date(), values: values, iccuAt: obd.readAt("ldcAmps"), portVolts: corrected ?? port, portCalibrated: corrected != nil, power: power
-        ))
+        var sample = TwelveVoltSample(
+            at: Date(), values: values, iccuAt: obd.readAt("ldcAmps"), portVolts: corrected ?? port,
+            portCalibrated: corrected != nil && calibration.isProven, power: power
+        )
+        sample.portCorrected = corrected != nil
+        add(sample)
     }
 
     // MARK: The adapter's own voltage
@@ -196,10 +207,10 @@ final class TwelveVoltMonitor {
         calibration.learn(raw: port, car: car, at: now)
         if !known, calibration.isKnown {
             // What's on the graph already gets the same correction, so learning it isn't drawn as a jump.
-            for i in samples.indices where !samples[i].portCalibrated {
+            for i in samples.indices where !samples[i].portCorrected {
                 guard let raw = samples[i].portVolts, let v = calibration.corrected(raw) else { continue }
                 samples[i].portVolts = v
-                samples[i].portCalibrated = true
+                samples[i].portCorrected = true
             }
         }
         guard let adapterId, calibration.words != before || now.timeIntervalSince(calibrationSavedAt ?? .distantPast) > 60,
@@ -296,7 +307,7 @@ final class TwelveVoltMonitor {
     func beginStartTest() {
         guard let elm = obd.elm, session === elm, testLoop == nil else { return }
         if let sample = latest, sample.power.isOff { save(sample, force: true) }
-        startTest = StartUpTest(calibrated: calibration.isKnown)
+        startTest = StartUpTest(calibrated: calibration.isProven)
         obd.pauseLive()
         ScreenAwake.hold("start-test")
         testLoop = Task { [weak self] in

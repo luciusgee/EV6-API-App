@@ -100,6 +100,36 @@ final class RealCarTests: XCTestCase {
         XCTAssertEqual(good.corrected(11.2) ?? 0, 12.2, accuracy: 0.05)
     }
 
+    /// Corrected isn't enough by itself: it has to be seen to move.
+    func testAFrozenAdapterNeverJudgesABattery() {
+        var c = PortCalibration()
+        for i in 0...30 { c.learn(raw: 13.3, car: 12.7, at: t0.addingTimeInterval(Double(i))) }
+        XCTAssertTrue(c.isKnown)
+        XCTAssertFalse(c.isProven)
+        for _ in 0...50 { c.observe(13.3) }
+        XCTAssertFalse(c.isProven)
+        XCTAssertTrue(c.words.contains("not yet seen to change"))
+        // A real one shows itself as soon as the car is off.
+        c.observe(11.9)
+        XCTAssertTrue(c.isProven)
+    }
+
+    /// READY and charging until 15 s ago, then switched off.
+    func testChargingThatHasStoppedIsntNow() {
+        var s = (0...20).map { charging(t0.addingTimeInterval(Double($0) - 36), .ready) }
+        s += (0...15).map { TwelveVoltSample(at: t0.addingTimeInterval(Double($0) - 15), power: .awake, bmsVolts: 12.6) }
+        XCTAssertNotEqual(TwelveVoltAnalysis(samples: s, now: t0, codes: []).verdict, .chargingNormally)
+    }
+
+    func testOldStartUpLowsFromUncheckedAdaptersDontCount() {
+        var old = TwelveVoltSnapshot(date: t0.addingTimeInterval(-86400), car: "x", sample: port(12.4, checked: false)[0], rested: true, verdict: .low, startLowestVolts: 9.9)
+        old.portCalibrated = nil
+        let now = (0...20).map { charging(t0.addingTimeInterval(Double($0) - 20), .ready) }
+        XCTAssertEqual(TwelveVoltAnalysis(samples: now, now: t0, codes: [], history: [old]).verdict, .chargingNormally)
+        old.portCalibrated = true
+        XCTAssertEqual(TwelveVoltAnalysis(samples: now, now: t0, codes: [], history: [old]).verdict, .suspect)
+    }
+
     private func port(_ volts: Double, checked: Bool, _ power: CarPower = .asleep) -> [TwelveVoltSample] {
         (0...10).map { TwelveVoltSample(at: t0.addingTimeInterval(Double($0) - 10), power: power, portVolts: volts, portCalibrated: checked) }
     }
@@ -151,7 +181,8 @@ final class RealCarTests: XCTestCase {
 
     func testSilenceWhileDrivingIsntAsleep() {
         XCTAssertEqual(CarPower.whenSilent(lastSeen: .ready, secondsAgo: 30), .unknown)
-        XCTAssertEqual(CarPower.whenSilent(lastSeen: .ready, secondsAgo: 3600), .asleep)
+        XCTAssertEqual(CarPower.whenSilent(lastSeen: .ready, secondsAgo: 3600), .unknown, "an hour of silence isn't proof")
+        XCTAssertEqual(CarPower.whenSilent(lastSeen: .ready, secondsAgo: 3 * 3600), .asleep)
         XCTAssertEqual(CarPower.whenSilent(lastSeen: .awake, secondsAgo: 30), .asleep)
         XCTAssertEqual(CarPower.whenSilent(lastSeen: nil, secondsAgo: 0), .asleep)
     }

@@ -17,7 +17,8 @@ public struct AnswerWatch: Equatable, Sendable {
 
     private var startedAt: Date
     private var answeredAt: Date?
-    private var attempts = 0
+    /// Attempts to recover since the last answer.
+    public private(set) var attempts = 0
     private var attemptAt: Date?
 
     public init(startedAt: Date) {
@@ -25,6 +26,7 @@ public struct AnswerWatch: Equatable, Sendable {
     }
 
     public mutating func answered(at: Date) {
+        if let answeredAt, at <= answeredAt { return }
         answeredAt = at
         attempts = 0
         attemptAt = nil

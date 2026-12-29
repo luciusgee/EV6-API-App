@@ -31,6 +31,8 @@ public actor LivePoller {
     /// The latest reply to each request, kept only while asked for (`keepRaw`): one record a request.
     public private(set) var raw: [OBDRequest: RawRecord] = [:]
     private var keepingRaw = false
+    /// When a module last replied, even to refuse: known during a round, not only at its end.
+    public private(set) var lastReplyAt: Date?
     /// Known requests with no sensor behind them, read only for their raw reply.
     private var extra: [OBDRequest] = []
 
@@ -99,6 +101,7 @@ public actor LivePoller {
             do {
                 let message = try await elm.send(request)
                 let arrived = now()
+                lastReplyAt = arrived
                 record(request, from: asked, .success(message))
                 let data = try ELM327.payload(message, for: request)
                 failures[request] = 0

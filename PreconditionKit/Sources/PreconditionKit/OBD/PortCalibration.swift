@@ -10,6 +10,8 @@ public struct PortCalibration: Codable, Equatable, Sendable {
     /// Everything seen, to catch an adapter whose reading never moves.
     private var rawSeen: Range?
     private var carSeen: Range?
+    /// Every reading of the adapter's, with the car answering or not.
+    private var everRaw: Range?
 
     private struct Pair: Codable, Equatable, Sendable {
         var at: Date
@@ -43,12 +45,23 @@ public struct PortCalibration: Codable, Equatable, Sendable {
     /// Already known, for the demo and tests.
     public init(offset: Double) {
         self.offset = offset
+        everRaw = Range(low: 11, high: 15)
     }
+
+    /// Any reading, to see that the adapter's figure moves at all.
+    public mutating func observe(_ raw: Double) {
+        everRaw = everRaw ?? Range(low: raw, high: raw)
+        everRaw?.add(raw)
+    }
+
+    /// Fit to judge a battery by: corrected, and seen to change. One stuck at a figure would pass for
+    /// corrected until the car's voltage moved.
+    public var isProven: Bool { isKnown && (everRaw?.width ?? 0) >= 0.3 }
 
     /// The adapter gives the same figure while the car's own voltage moves: its reading means nothing.
     public var isStuck: Bool {
         guard let rawSeen, let carSeen else { return false }
-        return carSeen.width >= 0.8 && rawSeen.width < 0.15
+        return carSeen.width >= 0.5 && rawSeen.width < 0.15
     }
 
     public var isKnown: Bool { offset != nil && !isStuck }
@@ -61,6 +74,7 @@ public struct PortCalibration: Codable, Equatable, Sendable {
 
     /// One reading of each, taken together. `car` is the 12 V battery's voltage as the car measures it.
     public mutating func learn(raw: Double, car: Double, at: Date) {
+        observe(raw)
         rawSeen = rawSeen ?? Range(low: raw, high: raw)
         rawSeen?.add(raw)
         carSeen = carSeen ?? Range(low: car, high: car)
@@ -81,6 +95,7 @@ public struct PortCalibration: Codable, Equatable, Sendable {
     public var words: String {
         if isStuck { return "Not used: this adapter's reading doesn't move with the car's" }
         guard let offset else { return "Not checked against the car yet" }
-        return abs(offset) < 0.05 ? "Checked against the car: accurate" : String(format: "Corrected by %+.1f V for this adapter", offset)
+        let text = abs(offset) < 0.05 ? "Checked against the car: accurate" : String(format: "Corrected by %+.1f V for this adapter", offset)
+        return isProven ? text : text + ", but not yet seen to change with the car, so it isn't used to judge the battery"
     }
 }

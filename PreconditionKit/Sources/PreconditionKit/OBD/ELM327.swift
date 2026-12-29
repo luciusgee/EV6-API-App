@@ -92,6 +92,9 @@ public actor ELM327 {
         self.pause = pause
     }
 
+    /// The bus a module last answered on, to come back to after a failed search or a restart.
+    private var provenProtocol: String?
+
     /// Every command goes through here. After a timeout it lets a late reply arrive and be dropped, then
     /// checks that the adapter is answering what it's asked.
     private func talk(_ command: String) async throws -> String {
@@ -175,6 +178,7 @@ public actor ELM327 {
     public func reinitialise() async throws {
         await acquire()
         defer { release() }
+        protocolNumber = provenProtocol ?? protocolNumber
         let number = protocolNumber
         currentHeader = nil
         initialised = false
@@ -262,8 +266,9 @@ public actor ELM327 {
         defer { release() }
         try await setHeader(request.header)
         let reply = try await talk(request.command)
-        if !isCAN { return try ISOTP.plainMessage(from: reply) }
-        return try ISOTP.message(from: reply, responseHeader: request.responseHeader)
+        let message = isCAN ? try ISOTP.message(from: reply, responseHeader: request.responseHeader) : try ISOTP.plainMessage(from: reply)
+        provenProtocol = protocolNumber
+        return message
     }
 
     /// Every ECU's whole answer, keyed by the ECU's request header (a reply on 0x7E8 → 0x7E0). For a
@@ -274,8 +279,10 @@ public actor ELM327 {
         defer { release() }
         try await setHeader(request.header)
         let reply = try await talk(request.command)
-        if !isCAN { return [request.header: try ISOTP.plainMessage(from: reply)] }
-        return try ISOTP.messagesByECU(from: reply, responseHeader: request.responseHeader)
+        let messages = isCAN
+            ? try ISOTP.messagesByECU(from: reply, responseHeader: request.responseHeader) : [request.header: try ISOTP.plainMessage(from: reply)]
+        provenProtocol = protocolNumber
+        return messages
     }
 
     /// The data after the positive-response byte and the echoed parameter.

@@ -38,10 +38,19 @@ final class RecoveryTests: XCTestCase {
         XCTAssertNotNil(ICCU.decode(data))
     }
 
+    /// A refusal, or one good reply in a slow round, is still an answer.
+    func testRepliesCountDuringARound() async throws {
+        let poller = LivePoller(elm: ELM327(transport: FakeOBDAdapter()), sensors: ICCU.sensors(ICCU.ldc2025), now: { t0 })
+        _ = try? await poller.poll()
+        let at = await poller.lastReplyAt
+        XCTAssertEqual(at, t0, "it refused, so it's there")
+    }
+
     func testAnswerWatch() {
         var w = AnswerWatch(startedAt: t0)
         XCTAssertEqual(w.state(at: t0.addingTimeInterval(3)), .waiting)
         w.answered(at: t0.addingTimeInterval(4))
+        w.answered(at: t0.addingTimeInterval(2)) // an older one changes nothing
         XCTAssertEqual(w.state(at: t0.addingTimeInterval(8)), .answering)
         XCTAssertFalse(w.shouldRecover(at: t0.addingTimeInterval(8)))
         XCTAssertEqual(w.state(at: t0.addingTimeInterval(11)), .silent, "nothing for over 5 s isn't live")

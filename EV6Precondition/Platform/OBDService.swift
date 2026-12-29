@@ -166,6 +166,9 @@ final class OBDService {
     @ObservationIgnored private var watch = AnswerWatch(startedAt: Date())
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var recovering = false
+    @ObservationIgnored private var lastBeat = Date()
+    @ObservationIgnored private var portVoltsSeen: Double?
+    @ObservationIgnored private var quietSince = Date()
 
     /// The connection in a word or two, from what's answering now.
     var statusText: String {
@@ -195,13 +198,26 @@ final class OBDService {
 
     private func beat(_ elm: ELM327) async {
         let now = Date()
+        // The phone was asleep, not the car: start watching again.
+        if now.timeIntervalSince(lastBeat) > 4 { watch = AnswerWatch(startedAt: now) }
+        lastBeat = now
+        if let at = await poller?.lastReplyAt { watch.answered(at: at) }
+        guard self.elm === elm else { return }
         let state = watch.state(at: now)
         if answering != (state == .answering) { answering = state == .answering }
         // Only while a screen wants the car: asking a parked car for ever would keep it awake.
         guard !livePaused, !recovering, carState != .connecting, !wanted.isEmpty else { return }
         if identified, live, state == .silent { carWentQuiet() }
         if identified, !live { restartIfNeeded() }
-        guard watch.shouldRecover(at: now), identified || carSilent else { return }
+        guard watch.shouldRecover(at: now) else { return }
+        // Setting the adapter up takes a second or two: never in the middle of a timed run.
+        if case .running? = run?.state { return }
+        if identified {
+            guard live else { return }
+        } else {
+            // A sleeping car is asked a few times, then left alone until its voltage moves (unlocked, started).
+            guard carSilent, watch.attempts < Self.sleepingAttempts else { return }
+        }
         watch.recovering(at: now)
         recovering = true
         defer { recovering = false }
@@ -220,6 +236,16 @@ final class OBDService {
             guard self.elm === elm else { return }
             if demo == nil, !link.isReady { linkLost() }
         }
+    }
+
+    private static let sleepingAttempts = 5
+
+    /// The adapter's voltage reading, taken while the car is silent: a jump means something has switched on.
+    func notePortVolts(_ volts: Double) {
+        defer { portVoltsSeen = volts }
+        guard let before = portVoltsSeen, abs(volts - before) >= 0.3, case .noAnswer = carState else { return }
+        watch = AnswerWatch(startedAt: .distantPast)
+        quietSince = Date()
     }
 
     /// One question, to see if the car is there yet.
@@ -258,6 +284,8 @@ final class OBDService {
         self.elm = elm
         carState = .connecting
         watch = AnswerWatch(startedAt: Date())
+        lastBeat = Date()
+        portVoltsSeen = nil
         startHeartbeat(elm)
         do {
             try await elm.initialise()
@@ -623,8 +651,12 @@ final class OBDService {
                     }
                 }
                 if self.quiet {
-                    // Ask everything every few seconds, rather than some of it constantly.
-                    try? await Task.sleep(for: .seconds(3))
+                    // Ask everything every few seconds, rather than some of it constantly; after five minutes
+                    // the car is probably parked, so only once a minute, to let it sleep.
+                    let began = self.quietSince
+                    let wait: TimeInterval = Date().timeIntervalSince(began) < 300 ? 3 : 60
+                    let until = Date().addingTimeInterval(wait)
+                    while Date() < until, !Task.isCancelled, self.quietSince == began { try? await Task.sleep(for: .seconds(1)) }
                     await poller.retryAll()
                     continue
                 }
@@ -674,6 +706,7 @@ final class OBDService {
     private func carWentQuiet() {
         guard !quiet else { return }
         quiet = true
+        quietSince = Date()
         carSilent = true
         carState = .noAnswer("No module is answering. Trying again by itself")
         latest = [:]

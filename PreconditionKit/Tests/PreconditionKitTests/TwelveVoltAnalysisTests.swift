@@ -262,9 +262,9 @@ final class TwelveVoltAnalysisTests: XCTestCase {
                 samples.append(TwelveVoltSample(at: clock.now(), values: values, portVolts: corrected ?? port, portCalibrated: corrected != nil, power: values.isEmpty ? .asleep : nil))
                 clock.advance(1)
             }
-            let a = TwelveVoltAnalysis(samples: samples, now: clock.now(), offFor: scenario.offFor, codes: [], history: scenario.history(now: t0, car: "demo"))
+            let a = TwelveVoltAnalysis(samples: samples, now: clock.now(), offFor: scenario.offFor, chargedAgo: scenario.chargedAgo, codes: [], history: scenario.history(now: t0, car: "demo"))
             XCTAssertEqual(a.verdict, scenario.expected, "\(scenario): \(a)")
-            XCTAssertEqual(availability, scenario == .newer ? .available(ICCU.ldc2025) : samples[0].power == .asleep ? .asleep : .available(ICCU.ldc))
+            XCTAssertEqual(availability, scenario == .newer ? .available(ICCU.ldc2025) : samples[0].power == .asleep || scenario == .lowAwake ? .asleep : .available(ICCU.ldc))
         }
     }
 

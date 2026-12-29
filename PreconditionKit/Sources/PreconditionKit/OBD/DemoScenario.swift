@@ -2,7 +2,7 @@ import Foundation
 
 /// Simulated 12 V situations, to see every verdict without a car.
 public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
-    case healthy, driving, toppedUp, weakBattery, notCharging, asleepFlat, newer
+    case healthy, driving, toppedUp, weakBattery, lowAwake, justCharged, notCharging, asleepFlat, newer
 
     public var id: String { rawValue }
 
@@ -12,6 +12,8 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
         case .driving: return "Driving"
         case .toppedUp: return "Topped up, charging paused"
         case .weakBattery: return "Weak battery, asleep"
+        case .lowAwake: return "Low, but still awake"
+        case .justCharged: return "Good, but just charged"
         case .notCharging: return "READY but not charging"
         case .asleepFlat: return "Asleep with a flat 12 V"
         case .newer: return "2025-on car"
@@ -24,6 +26,8 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
         case .healthy, .driving, .newer: return .chargingNormally
         case .toppedUp: return .toppedUp
         case .weakBattery: return .suspect
+        case .lowAwake: return .lowNotRested
+        case .justCharged: return .recentlyCharging
         case .notCharging: return .notCharging
         case .asleepFlat: return .flat
         }
@@ -57,6 +61,14 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
             car.aux.socPercent = 58
             car.aux.batteryAmps = 24
             car.aux.ldcAmps = 41
+        case .lowAwake:
+            // As on a real EV6 a few minutes after a drive.
+            car.ready = false
+            car.modules.remove(ICCU.header)
+            car.aux.batteryVolts = 12.1
+        case .justCharged:
+            car.asleep = true
+            car.aux.restingVolts = 12.9
         case .notCharging:
             car.aux.ldcTempC = 19
             car.aux.ldcVolts = 11.865
@@ -92,7 +104,10 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
     }
 
     /// How long the simulated car has been off.
-    public var offFor: Double? { self == .weakBattery || self == .asleepFlat ? 8 * 3600 : nil }
+    public var offFor: Double? { [.weakBattery, .asleepFlat, .justCharged].contains(self) ? 8 * 3600 : nil }
+
+    /// How long since the simulated car's 12 V battery was charging.
+    public var chargedAgo: Double? { self == .justCharged ? 3600 : nil }
 
     /// Earlier visits, for verdicts that need them. Only ever shown in the demo, never saved.
     public func history(now: Date, car: String) -> [TwelveVoltSnapshot] {

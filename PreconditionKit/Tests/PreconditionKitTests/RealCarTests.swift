@@ -152,6 +152,51 @@ final class RealCarTests: XCTestCase {
         XCTAssertNil(test.evidenceVolts)
     }
 
+    // MARK: Rested, or recently charging
+
+    private func judge(_ volts: Double, _ power: CarPower = .asleep, offFor: Double? = 8 * 3600, chargedAgo: Double? = nil, failed: Double? = nil) -> TwelveVoltAnalysis {
+        let s = (0...10).map { TwelveVoltSample(at: t0.addingTimeInterval(Double($0) - 10), power: power, bmsVolts: volts) }
+        return TwelveVoltAnalysis(samples: s, now: t0, offFor: offFor, chargedAgo: chargedAgo, failedStartAgo: failed, codes: [])
+    }
+
+    private func advisesLoadTest(_ a: TwelveVoltAnalysis) -> Bool { a.nextSteps.contains { $0.contains("load tested") } }
+
+    /// 8:48 pm: 12.1 V from the BMS, off but still awake.
+    func testLowWhileAwakeIsntCalledLow() {
+        let a = judge(12.1, .awake, offFor: nil)
+        XCTAssertEqual(a.verdict, .lowNotRested)
+        XCTAssertEqual(a.title, "Low, but not rested")
+        XCTAssertTrue(a.summary.hasPrefix("Check again after a few hours"))
+        XCTAssertFalse(advisesLoadTest(a))
+        XCTAssertEqual(judge(12.1, offFor: nil).verdict, .lowNotRested, "not known to be rested")
+        XCTAssertEqual(judge(12.1, offFor: 600).verdict, .lowNotRested)
+        XCTAssertEqual(judge(12.1).verdict, .low)
+        XCTAssertEqual(judge(11.8, .awake, offFor: nil).verdict, .flat)
+    }
+
+    func testAFailedStartKeepsTheLoadTestAdvice() {
+        XCTAssertTrue(advisesLoadTest(judge(12.1, .awake, offFor: nil, failed: 3600)))
+        XCTAssertTrue(advisesLoadTest(judge(12.7, failed: 5 * 86400)), "a good voltage doesn't cancel it")
+        XCTAssertTrue(judge(12.7, failed: 5 * 86400).reasons.contains { $0.contains("failed to start 5 days ago") })
+        XCTAssertFalse(advisesLoadTest(judge(12.7, failed: 60 * 86400)), "too long ago")
+        XCTAssertFalse(advisesLoadTest(judge(12.7)))
+    }
+
+    func testAGoodReadingSoonAfterChargingIsntHealthy() {
+        let a = judge(12.9, chargedAgo: 3600)
+        XCTAssertEqual(a.verdict, .recentlyCharging)
+        XCTAssertEqual(a.title, "Recently charging")
+        XCTAssertFalse(a.reasons.contains { $0.contains("resting voltage") })
+        XCTAssertEqual(judge(12.9, chargedAgo: 4 * 3600).verdict, .restingNormal)
+        // Low straight after charging is worth saying.
+        let low = judge(12.2, chargedAgo: 3600)
+        XCTAssertEqual(low.verdict, .lowNotRested)
+        XCTAssertTrue(low.reasons.contains { $0.contains("even though it was charging") })
+        XCTAssertFalse(TwelveVoltAnalysis.isRested(.asleep, offFor: 8 * 3600, chargedAgo: 3600))
+        XCTAssertTrue(TwelveVoltAnalysis.isRested(.asleep, offFor: 8 * 3600, chargedAgo: nil))
+        XCTAssertFalse(TwelveVoltAnalysis.isRested(.awake, offFor: 8 * 3600, chargedAgo: nil))
+    }
+
     // MARK: 7 and 8. The start-up test
 
     /// As the graph recorded it: 11.5 V, down to 11.2 V, then 12.6 V, on an adapter reading a volt low.

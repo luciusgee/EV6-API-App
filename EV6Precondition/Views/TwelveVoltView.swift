@@ -6,7 +6,8 @@ extension TwelveVoltAnalysis.Verdict {
     var color: Color {
         switch self {
         case .chargingNormally, .toppedUp, .restingNormal: return .green
-        case .low, .suspect: return .orange
+        case .low, .suspect, .lowNotRested: return .orange
+        case .recentlyCharging: return .yellow
         case .notCharging, .flat: return .red
         case .cantTell: return .gray
         }
@@ -18,6 +19,8 @@ extension TwelveVoltAnalysis.Verdict {
         case .toppedUp: return "pause.circle.fill"
         case .restingNormal: return "checkmark.circle.fill"
         case .low, .suspect: return "exclamationmark.triangle.fill"
+        case .lowNotRested: return "clock.badge.exclamationmark.fill"
+        case .recentlyCharging: return "clock.fill"
         case .notCharging, .flat: return "exclamationmark.octagon.fill"
         case .cantTell: return "questionmark.circle.fill"
         }
@@ -30,6 +33,8 @@ extension TwelveVoltAnalysis.Verdict {
         case .toppedUp: return "Topped up"
         case .restingNormal: return "Normal"
         case .low: return "Low"
+        case .lowNotRested: return "Low, not rested"
+        case .recentlyCharging: return "Recently charging"
         case .suspect: return "Suspect"
         case .notCharging: return "Not charging"
         case .flat: return "Flat"
@@ -118,7 +123,8 @@ struct TwelveVoltView: View {
                 }
                 if let analysis = monitor.analysis {
                     TwelveVoltVerdictCard(analysis: analysis)
-                    if monitor.latest?.power == .asleep { restQuestion }
+                    if monitor.latest?.power.isOff == true { restQuestion }
+                    failedStartCard
                 }
                 if obd.adapterConnected {
                     Card("Now") { TwelveVoltFigures(sample: monitor.latest, iccu: obd.iccu, portUnsupported: monitor.portUnsupported, calibration: monitor.calibration) }
@@ -181,14 +187,40 @@ struct TwelveVoltView: View {
 
     private var restQuestion: some View {
         @Bindable var monitor = monitor
-        return Card("How long has the car been off?") {
-            Picker("Off for", selection: $monitor.rest) {
+        return Card("When was it last driven or charging?") {
+            Picker("Last used", selection: $monitor.rest) {
                 ForEach(TwelveVoltMonitor.Rest.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
-            Text("The voltage only means much once the car has been off and asleep for a few hours. Unlocking or opening it wakes it up.")
+            if let seen = monitor.seenCharging {
+                Label("Recently charging: the app saw it at \(seen.formatted(date: .omitted, time: .shortened)).", systemImage: "bolt.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.yellow)
+            } else {
+                Toggle("Recently charging", isOn: $monitor.markedCharging)
+                Text("Turn this on if it was plugged in and charging in the last 3 hours, such as overnight. The app can't see that by itself.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text("The voltage only means much once the car has been locked and left for a few hours, without charging.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    /// Marked by hand: the app is rarely connected when a car won't start.
+    private var failedStartCard: some View {
+        Card("Has it failed to start lately?") {
+            Toggle("It failed to start", isOn: Binding(
+                get: { monitor.failedStart != nil },
+                set: { monitor.failedStart = $0 ? Date() : nil }
+            ))
+            if let when = monitor.failedStart {
+                DatePicker("When", selection: Binding(get: { when }, set: { monitor.failedStart = $0 }), in: ...Date(), displayedComponents: [.date, .hourAndMinute])
+                Text("Kept in the report, and the advice to load test the battery stays up for 30 days.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -454,7 +486,7 @@ struct TwelveVoltHistory: View {
     private func detail(_ s: TwelveVoltSnapshot) -> String {
         var parts = [s.power.words]
         if s.batteryVolts == nil, s.portVolts != nil { parts.append(s.portCalibrated == true ? "at the OBD port, corrected" : "at the OBD port, not checked") }
-        if s.power.isOff { parts.append(s.rested == true ? "rested" : "not known to be rested") }
+        if s.power.isOff { parts.append(s.rested == true ? "rested" : s.recentlyCharged == true ? "recently charging" : s.rested == false ? "not rested" : "not known to be rested") }
         if let a = s.batteryAmps { parts.append(amps(a, signed: true)) }
         if let soc = s.socPercent { parts.append(String(format: "%.0f%%", soc)) }
         if let low = s.startLowestVolts { parts.append(String(format: "start-up low %.1f V", low)) }

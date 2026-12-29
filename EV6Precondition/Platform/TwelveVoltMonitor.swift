@@ -8,8 +8,8 @@ import PreconditionKit
 @MainActor
 @Observable
 final class TwelveVoltMonitor {
-    /// What the user says about how long the car has been off. The app can't know: the car may have been
-    /// used without it.
+    /// What the user says about how long since the car was driven or charging. The app can't know: either
+    /// may have happened without it.
     enum Rest: String, CaseIterable, Identifiable {
         case notSure, recently, hours
 
@@ -54,6 +54,75 @@ final class TwelveVoltMonitor {
     @ObservationIgnored private var portRefusals = 0
     private(set) var startTest: StartUpTest?
     var rest: Rest = .notSure { didSet { judge() } }
+
+    /// The user says it was charging in the last few hours, for charging the app didn't see. Lapses by itself.
+    var markedCharging: Bool {
+        get { chargingMark.map { Date().timeIntervalSince($0) < TwelveVoltLimits.restedAfter } ?? false }
+        set {
+            chargingMark = newValue ? Date() : nil
+            judge()
+        }
+    }
+    private var chargingMark: Date?
+    /// Whose marks these are.
+    @ObservationIgnored private var marksCar = ""
+    @ObservationIgnored private var marksAreDemo = false
+    /// When the 12 V battery was last seen charging, by driving, a charger or a top-up.
+    private(set) var chargedAt: Date?
+    @ObservationIgnored private var chargedSavedAt: Date?
+    /// When the user says the car failed to start.
+    var failedStart: Date? {
+        didSet {
+            if !sessionIsDemo, failedStart != oldValue { Self.remember(failedStart, Self.failedKey, car) }
+            judge()
+        }
+    }
+
+    /// The app itself saw it charging in the last few hours.
+    var seenCharging: Date? {
+        guard let chargedAt, Date().timeIntervalSince(chargedAt) < TwelveVoltLimits.restedAfter else { return nil }
+        return chargedAt
+    }
+
+    private var chargedAgo: Double? {
+        [chargedAt, markedCharging ? Date() : nil].compactMap { $0 }.max().map { max(0, Date().timeIntervalSince($0)) }
+    }
+
+    private static let chargedKey = "twelveVoltChargedAt"
+    private static let failedKey = "failedStarts"
+
+    private static func remember(_ date: Date?, _ key: String, _ car: String) {
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        all[car] = date
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    private func loadMarks() {
+        // A mark made today survives the adapter reconnecting, but not a visit to the demo car.
+        if sessionIsDemo || marksAreDemo || marksCar != car { chargingMark = nil }
+        marksAreDemo = sessionIsDemo
+        marksCar = car
+        chargedSavedAt = nil
+        if sessionIsDemo {
+            chargedAt = obd.demoScenario.chargedAgo.map { Date().addingTimeInterval(-$0) }
+            failedStart = nil
+            return
+        }
+        let saved = UserDefaults.standard.dictionary(forKey: Self.chargedKey)?[car] as? Date
+        // Charges recorded on the Charging screen count too.
+        chargedAt = [saved, ChargeStore.shared.sessions.last?.updated].compactMap { $0 }.max()
+        failedStart = UserDefaults.standard.dictionary(forKey: Self.failedKey)?[car] as? Date
+    }
+
+    /// Notes the 12 V battery being charged now, whatever is doing it.
+    private func noteCharging(_ sample: TwelveVoltSample) {
+        let filling = (sample.iccu?.ldcAmps ?? 0) >= TwelveVoltLimits.idleAmps && (sample.iccu?.batteryAmps ?? 0) > 0.5
+        guard filling || sample.power == .charging || sample.power == .toppingUp else { return }
+        chargedAt = sample.at
+        guard !sessionIsDemo, sample.at.timeIntervalSince(chargedSavedAt ?? .distantPast) > 60 else { return }
+        chargedSavedAt = sample.at
+        Self.remember(sample.at, Self.chargedKey, car)
+    }
 
     private let obd: OBDService
     private let store = TwelveVoltStore.shared
@@ -127,6 +196,7 @@ final class TwelveVoltMonitor {
         if sessionIsDemo || lastSeenDemo { lastSeen = nil }
         lastSeenDemo = sessionIsDemo
         loadCalibration()
+        loadMarks()
         snapshotIDs = [:]
         offSnapshot = nil
         savedAt = nil
@@ -139,6 +209,8 @@ final class TwelveVoltMonitor {
     /// One reading. Leaves the adapter alone while a run is being timed or the start-up test has it.
     private func tick() async {
         if session !== obd.elm { newSession(obd.elm) }
+        // The car says who it is a moment after connecting.
+        if marksCar != car { loadMarks() }
         defer { expire() }
         guard let elm = obd.elm, obd.run == nil, startTest == nil || testLoop == nil else { return }
         let state = obd.carState
@@ -224,6 +296,7 @@ final class TwelveVoltMonitor {
     private func add(_ sample: TwelveVoltSample) {
         samples.append(sample)
         latest = sample
+        noteCharging(sample)
         // Seen in use: whatever was said about how long it had been off no longer holds.
         if rest != .notSure, [.on, .ready, .charging].contains(sample.power) { rest = .notSure }
         if samples.count > Self.sampleLimit { samples.removeFirst(samples.count - Self.sampleLimit) }
@@ -238,7 +311,8 @@ final class TwelveVoltMonitor {
     private func judge() {
         guard session != nil else { return }
         analysis = TwelveVoltAnalysis(
-            samples: samples, now: Date(), offFor: rest.seconds, codes: codes, silentModules: silentModules,
+            samples: samples, now: Date(), offFor: rest.seconds, chargedAgo: chargedAgo,
+            failedStartAgo: failedStart.map { Date().timeIntervalSince($0) }, codes: codes, silentModules: silentModules,
             history: history.filter { !snapshotIDs.values.contains($0.id) },
             startLowestVolts: startTest?.evidenceVolts, iccuUnsupported: iccuUnsupported
         )
@@ -258,12 +332,13 @@ final class TwelveVoltMonitor {
         snapshotIDs[key] = id
         if sample.power.isOff { offSnapshot = id }
         let before = store.snapshots.first { $0.id == id }
-        let rested: Bool? = sample.power.isOff ? (rest == .notSure ? nil : rest == .hours && sample.power == .asleep) : nil
+        let rested: Bool? = sample.power.isOff ? (rest == .notSure ? nil : TwelveVoltAnalysis.isRested(sample.power, offFor: rest.seconds, chargedAgo: chargedAgo)) : nil
         var snapshot = TwelveVoltSnapshot(
             date: before?.date ?? sample.at, car: car, sample: sample, rested: rested, verdict: analysis.verdict,
             startLowestVolts: before?.startLowestVolts, odometerKm: obd.latest["odometer"] ?? before?.odometerKm
         )
         snapshot.id = id
+        snapshot.recentlyCharged = chargedAgo.map { $0 < TwelveVoltLimits.restedAfter } ?? false
         store.upsert(snapshot)
     }
 

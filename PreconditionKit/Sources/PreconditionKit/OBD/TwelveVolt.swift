@@ -96,7 +96,9 @@ public enum TwelveVoltLimits {
     public static let notChargingFor = 60.0
     public static let lowVolts = 12.4
     public static let flatVolts = 12.0
-    /// Resting voltage means something after this long off, s.
+    /// Load test advice stays up this long after a failed start, s.
+    public static let failedStartWindow = 30 * 86400.0
+    /// Resting voltage means something after this long off, and not charging, s.
     public static let restedAfter = 3 * 3600.0
     /// A start-up drop below this is deep, V.
     public static let deepDropVolts = 10.5
@@ -210,8 +212,10 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
     /// The car's VIN, or its model when it gave none.
     public var car: String
     public var power: CarPower
-    /// Off long enough for the voltage to mean something; nil when that isn't known.
+    /// Off, and not charging, long enough for the voltage to mean something; nil when that isn't known.
     public var rested: Bool?
+    /// The 12 V battery had been charged in the few hours before.
+    public var recentlyCharged: Bool?
     public var portVolts: Double?
     /// Nil in snapshots from before the app checked adapters.
     public var portCalibrated: Bool?
@@ -278,6 +282,10 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         case chargingNormally, toppedUp, notCharging, low, flat, suspect
         /// Off, and the voltage is where it should be. Says nothing about how it copes with a load.
         case restingNormal
+        /// Low with the car off, but it hasn't had the hours of rest that would make that mean much.
+        case lowNotRested
+        /// A good voltage soon after charging, which flatters any battery.
+        case recentlyCharging
         case cantTell
     }
 
@@ -297,9 +305,11 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
 
     static let dontRely = "Don't rely on the car for a journey: if the 12 V battery runs down while driving, the car can lose drive power."
 
-    /// `offFor` is how long the car is known to have been off, nil when it isn't known. `history` is this
-    /// car's earlier snapshots, oldest first.
-    public init(samples: [TwelveVoltSample], now: Date, offFor: Double? = nil, codes: [TroubleCode]? = nil, silentModules: [String] = [], history: [TwelveVoltSnapshot] = [], startLowestVolts: Double? = nil, iccuUnsupported: Bool = false) {
+    /// `offFor` is how long the car is known to have been off, nil when it isn't known. `chargedAgo` is how
+    /// long since its 12 V battery was last known to be charging, by driving, a charger or a top-up.
+    /// `failedStartAgo` is how long since the user says it failed to start. `history` is this car's earlier
+    /// snapshots, oldest first.
+    public init(samples: [TwelveVoltSample], now: Date, offFor: Double? = nil, chargedAgo: Double? = nil, failedStartAgo: Double? = nil, codes: [TroubleCode]? = nil, silentModules: [String] = [], history: [TwelveVoltSnapshot] = [], startLowestVolts: Double? = nil, iccuUnsupported: Bool = false) {
         typealias L = TwelveVoltLimits
         verdict = .cantTell
         title = "Can't tell yet"
@@ -329,7 +339,7 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         } else if let state, state.highVoltageOn {
             judgeCharging(trend, state: state, now: now, iccuUnsupported: iccuUnsupported)
         } else if let state, state.isOff {
-            judgeResting(trend, offFor: offFor)
+            judgeResting(trend, offFor: offFor, chargedAgo: chargedAgo)
         } else {
             if let line = TwelveVoltSample.line(trend) { reasons.append(line) }
             if state == .on {
@@ -343,7 +353,12 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
 
         judgeHistory(history, now: now, startLowestVolts: startLowestVolts)
         judgeCodes(codes, silent: silentModules)
-        if verdict == .suspect || verdict == .low || verdict == .flat {
+        let failedStart = failedStartAgo.map { (0...L.failedStartWindow).contains($0) } ?? false
+        if failedStart, let ago = failedStartAgo {
+            let days = Int(ago / 86400)
+            reasons.append("It failed to start \(days == 0 ? "in the last day" : days == 1 ? "yesterday" : "\(days) days ago"), as you marked.")
+        }
+        if verdict == .suspect || verdict == .low || verdict == .flat || failedStart {
             nextSteps.append("Have the 12 V battery load tested by a dealer, garage or battery shop.")
         }
     }
@@ -497,7 +512,13 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
 
     // MARK: Off
 
-    private mutating func judgeResting(_ trend: [TwelveVoltSample], offFor: Double?) {
+    /// Whether a voltage with the car off says much: hours since it was used or charged, and asleep.
+    public static func isRested(_ power: CarPower?, offFor: Double?, chargedAgo: Double?) -> Bool {
+        typealias L = TwelveVoltLimits
+        return power == .asleep && (offFor ?? 0) >= L.restedAfter && (chargedAgo ?? .infinity) >= L.restedAfter
+    }
+
+    private mutating func judgeResting(_ trend: [TwelveVoltSample], offFor: Double?, chargedAgo: Double?) {
         typealias L = TwelveVoltLimits
         let samples = trend.filter { $0.volts != nil }
         guard !samples.isEmpty else {
@@ -526,12 +547,17 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         }
         let fromPort = samples.last?.voltsFromPort == true
         reasons.append(String(format: "%.1f V with the car off%@.", volts, fromPort ? ", at the OBD port, corrected for this adapter" : ""))
-        switch offFor {
-        case let t? where t >= L.restedAfter && trend.last?.power == .asleep:
+        let rested = Self.isRested(trend.last?.power, offFor: offFor, chargedAgo: chargedAgo)
+        let charged = chargedAgo.map { $0 < L.restedAfter } ?? false
+        if rested {
             reasons.append("The car has been off for a few hours, so this is a resting voltage.")
-        case .some:
+        } else if charged {
+            notChecked.append("A rested voltage: the 12 V battery was charging in the last few hours, which holds its voltage up.")
+        } else if trend.last?.power == .awake {
+            notChecked.append("A rested voltage: the car is still awake, and its computers pull the voltage down.")
+        } else if offFor != nil {
             notChecked.append("A rested voltage: the car was used or woken recently, which moves the reading. Read again after a few hours off.")
-        case nil:
+        } else {
             notChecked.append("Whether the battery has rested: the app doesn't know how long the car has been off. Unlocking or opening the car wakes it.")
         }
         notChecked.append("Charging: only visible with the car READY.")
@@ -544,6 +570,18 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
                 "Charge or jump the 12 V battery as the owner's manual describes, or call your breakdown service.",
                 "If it starts, check here that it's charging before you rely on it.",
             ]
+        } else if volts <= L.lowVolts, !rested {
+            verdict = .lowNotRested
+            title = "Low, but not rested"
+            summary = "Check again after a few hours. A 12 V battery can read low for a while when the car is awake or has just been used."
+            if charged { reasons.append("It's low even though it was charging in the last few hours, which makes a weak battery more likely.") }
+            nextSteps.append("Lock the car, leave it for at least 3 hours without charging, then read it again.")
+            nextSteps.append("Next time it's READY, check here that it's charging.")
+        } else if charged {
+            verdict = .recentlyCharging
+            title = "Recently charging"
+            summary = "Charging tops up the 12 V battery too, so a good voltage now doesn't show that it's healthy or that it holds its charge."
+            nextSteps.append("Read it again at least 3 hours after charging or driving, with the car locked.")
         } else if volts <= L.lowVolts {
             verdict = .low
             title = "Low battery"

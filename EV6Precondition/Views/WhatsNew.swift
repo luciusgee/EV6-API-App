@@ -23,6 +23,11 @@ enum WhatsNew {
     }
 
     static let releases: [Release] = [
+        Release(number: 7, title: "Rested, or just charged?", items: [
+            Item("clock.badge.exclamationmark", "Low, but not rested", "A low reading with the car awake or just used says to check again after a few hours, instead of calling the battery low."),
+            Item("bolt.badge.clock", "Recently charging", "Charging and driving top up the 12 V battery, so a good reading soon after isn't called healthy. The app notices when it can, and you can mark charging it didn't see."),
+            Item("exclamationmark.arrow.circlepath", "Mark a failed start", "Tell the app when the car wouldn't start. It goes in the report, and the load test advice stays up."),
+        ]),
         Release(number: 6, title: "A start-up test that catches the start", items: [
             Item("bolt.car.fill", "Records every start", "The test keeps going however low the battery, catches Start even if you press it early, and fills in the lowest voltage and the time to READY."),
             Item("dial.low", "Uses your adapter's correction", "The start-up test corrects the voltage before judging it. Until your adapter has been checked, it shows the figure as uncalibrated instead of calling it too low."),

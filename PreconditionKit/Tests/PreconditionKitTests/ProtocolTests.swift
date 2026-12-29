@@ -129,7 +129,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(all[0x7E1], [0x80, 0x00, 0x00, 0x01])
 
         // 7E0 stops after the first block (its bit 0x20 is clear); 7E1 goes on to 0x40.
-        let pids = await Diagnostics(elm: elm).supportedPIDs()
+        let pids = await Diagnostics(elm: elm, pause: { _ in }).supportedPIDs()
         XCTAssertTrue(pids.contains(0x0D))
         XCTAssertTrue(pids.contains(0x01))
         XCTAssertTrue(pids.contains(0x42))
@@ -144,7 +144,7 @@ final class ProtocolTests: XCTestCase {
         ])
         let elm = ELM327(transport: transport)
         try await elm.initialise()
-        let codes = try await Diagnostics(elm: elm).emissionCodes()
+        let codes = try await Diagnostics(elm: elm, pause: { _ in }).emissionCodes()
         XCTAssertEqual(codes.map(\.code), ["P0133", "P0171", "C0123"])
         XCTAssertEqual(codes.map(\.ecuHeader), [0x7E0, 0x7E2, 0x7E2])
         // Stored and pending from the same ECU: one code with both bits.

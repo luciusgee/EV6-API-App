@@ -188,8 +188,8 @@ struct TwelveVoltView: View {
             ForEach(related) { code in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(code.displayCode).font(.body.monospaced().weight(.semibold))
-                    Text(code.meaning ?? "Meaning unknown: ask a dealer to look it up").font(.subheadline)
-                    Text(code.stateText.capitalizingFirst).font(.caption).foregroundStyle(.secondary)
+                    Text(code.meaning ?? TroubleCode.unknownMeaning).font(.subheadline)
+                    Text(code.activityText).font(.caption).foregroundStyle(.secondary)
                 }
             }
         } else {

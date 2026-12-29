@@ -381,6 +381,14 @@ final class OBDService {
         return out
     }
 
+    /// The car's speed now: the live reading if it's from the last few seconds, else one fresh read. Nil
+    /// when the car doesn't say.
+    func speedNow() async -> Double? {
+        if live, let last = history["speed"]?.last, Date().timeIntervalSince(last.0) < 5 { return last.1 }
+        guard let elm, let sensor = sensor("speed"), let data = try? await elm.read(sensor.request) else { return nil }
+        return sensor.value(from: data)
+    }
+
     /// A simulated EV6 instead of a real car, to try everything without an adapter.
     func startDemo(_ scenario: DemoScenario = .healthy) {
         disconnect()

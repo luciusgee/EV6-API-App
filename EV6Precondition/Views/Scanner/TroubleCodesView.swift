@@ -1,81 +1,76 @@
 import PreconditionKit
 import SwiftUI
 
+/// What to say before and after asking every module.
+enum ScanSafety {
+    static let before = "Park, stay in Park, and don't drive until the scan has finished."
+    static let speedUnknown = "The app can't read the car's speed. Only carry on if it's parked."
+    static let warnings = "If ABS, ESC, parking brake or steering warnings come on: stop scanning, unplug the adapter and restart the car. Don't drive if any of them stay on."
+    static let moving = "The car is moving. Park before scanning."
+}
+
 /// Reads trouble codes from every module, explains them, and clears them.
 struct TroubleCodesView: View {
     @Environment(OBDService.self) private var obd
-    @State private var modules: [ECU] = []
-    @State private var codes: [UInt16: [TroubleCode]] = [:]
+    @Environment(Preferences.self) private var prefs
+    @State private var modules: [Diagnostics.ModuleCodes] = []
     @State private var emission: [TroubleCode] = []
     @State private var progress: (Int, Int)?
-    @State private var scanned = false
+    @State private var busy = false
+    @State private var lastScan: Scan?
+    @State private var readAt: Date?
     @State private var error: String?
+    @State private var confirmScan = false
+    @State private var speedUnknown = false
     @State private var confirmClear: ECU?
     @State private var confirmClearAll = false
+    @State private var sharing = false
     @State private var detail: TroubleCode?
 
-    private var total: Int { codes.values.reduce(0) { $0 + $1.count } + emission.count }
+    private enum Scan { case full, twelveVolt, generic }
+
+    private var stored: [TroubleCode] { emission.filter { $0.source == .emission } }
+    private var permanent: [TroubleCode] { emission.filter { $0.source == .permanent } }
+    private var all: [TroubleCode] { modules.flatMap(\.codes) + emission }
+    private var clearable: Bool { all.contains(where: \.isClearable) }
     /// Any other car: only the standard emission codes, no modules to walk.
-    private var generic: Bool { Preferences.shared.platform == .generic }
+    private var generic: Bool { prefs.platform == .generic }
 
     var body: some View {
         List {
             NotConnectedHint()
-            Section {
-                Button {
-                    Task { await scan() }
-                } label: {
-                    HStack {
-                        Label(scanned ? "Scan Again" : generic ? "Read Trouble Codes" : "Scan All Modules", systemImage: "magnifyingglass")
-                        Spacer()
-                        if progress != nil { ProgressView() }
-                    }
-                }
-                .disabled(obd.carState != .connected || progress != nil)
-                if let progress, !generic {
-                    ProgressView(value: Double(progress.0), total: Double(max(progress.1, 1))) {
-                        Text("Checking module \(progress.0) of \(progress.1)").font(.caption)
-                    }
-                }
-                if let error {
-                    Text(error).foregroundStyle(.orange).font(.footnote)
-                }
-            } footer: {
-                if scanned && progress == nil && generic {
-                    Text(total == 0
-                        ? "No emission trouble codes stored."
-                        : "\(total) emission code\(total == 1 ? "" : "s").")
-                } else if scanned && progress == nil {
-                    Text(total == 0
-                        ? "No trouble codes in \(modules.count) modules."
-                        : "\(total) code\(total == 1 ? "" : "s") in \(modules.count) modules.")
-                } else if generic {
-                    Text("Reads the engine's stored and pending emission codes (OBD-II) with the car switched on.")
-                } else {
-                    Text("Asks each module for its stored, pending and active codes. Takes about 20 seconds with the car switched on.")
-                }
-            }
-
-            if !emission.isEmpty {
+            if all.contains(where: \.isICCURecallCode) { recallBanner }
+            scanSection
+            if !stored.isEmpty {
                 Section("Emission codes (OBD-II)") {
-                    ForEach(emission) { code in CodeRow(code: code) { detail = code } }
+                    ForEach(stored) { code in CodeRow(code: code) { detail = code } }
                 }
             }
-
-            ForEach(modules) { ecu in
-                let list = codes[ecu.header] ?? []
+            if !permanent.isEmpty {
                 Section {
-                    if list.isEmpty {
+                    ForEach(permanent) { code in CodeRow(code: code) { detail = code } }
+                } header: {
+                    Text("Permanent codes (OBD-II)")
+                } footer: {
+                    Text("The car clears these itself once it has checked the fault is gone. No scanner can.")
+                }
+            }
+            ForEach(modules, id: \.ecu) { module in
+                Section {
+                    if module.unreadable {
+                        Label("Answered, but wouldn't give its codes", systemImage: "questionmark.circle.fill")
+                            .foregroundStyle(.orange)
+                    } else if module.codes.isEmpty {
                         Label("No codes", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                     }
-                    ForEach(list) { code in CodeRow(code: code) { detail = code } }
+                    ForEach(module.codes) { code in CodeRow(code: code) { detail = code } }
                 } header: {
                     HStack {
-                        Text(ecu.name)
+                        Text(module.ecu.name)
                         Spacer()
-                        if !list.isEmpty {
-                            Button("Clear") { confirmClear = ecu }
+                        if !module.codes.isEmpty {
+                            Button("Clear") { confirmClear = module.ecu }
                                 .font(.caption.weight(.semibold))
                                 .textCase(nil)
                         }
@@ -85,62 +80,184 @@ struct TroubleCodesView: View {
         }
         .navigationTitle("Trouble codes")
         .toolbar {
-            if total > 0 {
+            if lastScan != nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { sharing = true } label: { Label("Save or share", systemImage: "square.and.arrow.up") }
+                }
+            }
+            if clearable {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Clear All", role: .destructive) { confirmClearAll = true }
                 }
             }
+        }
+        .confirmationDialog("Is the car parked?", isPresented: $confirmScan, titleVisibility: .visible) {
+            Button("It's parked: scan every module") { Task { await fullScan() } }
+        } message: {
+            Text((speedUnknown ? ScanSafety.speedUnknown + " " : "") + ScanSafety.before + "\n\n" + ScanSafety.warnings)
         }
         .confirmationDialog(
             "Clear codes in \(confirmClear?.name ?? "")?",
             isPresented: Binding(get: { confirmClear != nil }, set: { if !$0 { confirmClear = nil } }),
             titleVisibility: .visible
         ) {
+            Button("Save the list first") { sharing = true }
             Button("Clear Codes", role: .destructive) {
                 if let ecu = confirmClear { Task { await clear([ecu]) } }
             }
         } message: {
-            Text("Clearing doesn't fix anything: a real fault comes straight back. Note the codes first. The car must be switched on, and not driving."
+            Text("Clearing doesn't fix anything: a real fault comes straight back, and a dealer can't see what was cleared. The car must be switched on, and not driving."
                 + (confirmClear.map { Self.safety.contains($0.header) } == true
                     ? " This is a safety system: have a real fault here checked before driving." : ""))
         }
         .confirmationDialog("Clear all trouble codes?", isPresented: $confirmClearAll, titleVisibility: .visible) {
+            Button("Save the list first") { sharing = true }
             Button("Clear All Codes", role: .destructive) {
-                Task { await clear(modules.filter { !(codes[$0.header] ?? []).isEmpty }, emission: !emission.isEmpty) }
+                Task { await clear(modules.filter { !$0.codes.isEmpty }.map(\.ecu), emission: !stored.isEmpty) }
             }
         } message: {
-            Text("Clearing doesn't fix anything: a real fault comes straight back. The car must be switched on, and not driving.")
+            Text("Clearing doesn't fix anything: a real fault comes straight back, and a dealer can't see what was cleared. Permanent codes stay. The car must be switched on, and not driving.")
+        }
+        .sheet(isPresented: $sharing) {
+            CodeListSheet(text: TroubleCode.report(
+                all, unreadable: modules.filter(\.unreadable).map(\.ecu), car: (obd.demo != nil ? "DEMO " : "") + prefs.model.fullName,
+                vin: prefs.vin, at: readAt ?? Date()
+            ))
         }
         .sheet(item: $detail) { code in
             CodeDetail(code: code)
         }
     }
 
-    private func scan() async {
-        guard let elm = obd.elm else { return }
-        let diag = Diagnostics(elm: elm)
+    private var recallBanner: some View {
+        Section {
+            NavigationLink {
+                TwelveVoltView()
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("P1A90-96: 12 V charging fault code", systemImage: "exclamationmark.octagon.fill")
+                        .font(.headline)
+                        .foregroundStyle(.red)
+                    Text("DC/DC converter input voltage sensor fault. Kia's ICCU recall bulletin checks for this code: ask a dealer. Tap to see whether the 12 V battery is charging.")
+                        .font(.subheadline)
+                }
+            }
+        }
+    }
+
+    private var scanSection: some View {
+        Section {
+            Button {
+                Task { await askToScan() }
+            } label: {
+                HStack {
+                    Label(generic ? "Read Trouble Codes" : "Scan All Modules", systemImage: "magnifyingglass")
+                    Spacer()
+                    if busy { ProgressView() }
+                }
+            }
+            .disabled(obd.carState != .connected || busy)
+            if !generic {
+                Button {
+                    Task { await quickScan() }
+                } label: {
+                    Label("12 V and charging only", systemImage: "minus.plus.batteryblock")
+                }
+                .disabled(obd.carState != .connected || busy)
+            }
+            if let progress, !generic {
+                ProgressView(value: Double(progress.0), total: Double(max(progress.1, 1))) {
+                    Text("Checking module \(progress.0) of \(progress.1)").font(.caption)
+                }
+            }
+            if let error {
+                Text(error).foregroundStyle(.orange).font(.footnote)
+            }
+        } footer: {
+            Text(footer)
+        }
+    }
+
+    private var footer: String {
+        guard let lastScan, !busy else {
+            return generic
+                ? "Reads the engine's stored, pending and permanent emission codes (OBD-II) with the car switched on."
+                : "Scan All asks each module for its codes and takes about 30 seconds with the car switched on. The 12 V scan asks only the ICCU, battery and vehicle control modules."
+        }
+        let n = all.count
+        let count = n == 0 ? "No trouble codes" : "\(n) code\(n == 1 ? "" : "s")"
+        switch lastScan {
+        case .generic: return n == 0 ? "No emission trouble codes." : count + "."
+        case .twelveVolt: return count + " in the 12 V and charging modules. The other modules weren't asked."
+        case .full: return count + " in \(modules.count) modules. " + ScanSafety.warnings
+        }
+    }
+
+    /// Refuses while moving; otherwise asks for the car to be parked first.
+    private func askToScan() async {
         error = nil
-        progress = (0, generic ? 0 : ECU.egmp.count)
-        defer { progress = nil }
-        // Any other car: the standard emission codes every OBD-II car keeps.
-        if generic {
-            modules = []
-            codes = [:]
-            emission = []
-            guard let found = await readEmission(diag) else { return }
-            emission = found
-            scanned = true
+        busy = true
+        let kmh = await obd.speedNow()
+        busy = false
+        if let kmh, kmh > 0 {
+            error = ScanSafety.moving
             return
         }
+        if generic { return await readGeneric() }
+        speedUnknown = kmh == nil
+        confirmScan = true
+    }
+
+    /// Any other car: the standard emission codes every OBD-II car keeps.
+    private func readGeneric() async {
+        guard let elm = obd.elm else { return }
+        busy = true
+        defer { busy = false }
+        modules = []
+        emission = []
+        lastScan = nil
+        guard let found = await readEmission(Diagnostics(elm: elm)) else { return }
+        emission = found
+        lastScan = .generic
+        readAt = Date()
+    }
+
+    private func fullScan() async {
+        guard let elm = obd.elm, !busy else { return }
+        let diag = Diagnostics(elm: elm)
+        error = nil
+        busy = true
+        progress = (0, ECU.egmp.count)
+        defer {
+            busy = false
+            progress = nil
+        }
         do {
-            modules = try await diag.scan { i, n in await MainActor.run { progress = (i, n) } }
-            var found: [UInt16: [TroubleCode]] = [:]
-            for ecu in modules {
-                found[ecu.header] = (try? await diag.troubleCodes(ecu)) ?? []
-            }
-            codes = found
+            let found = try await diag.scanCodes { i, n in await MainActor.run { progress = (i, n) } }
+            modules = found
             emission = await readEmission(diag) ?? []
-            scanned = true
+            lastScan = .full
+            readAt = Date()
+        } catch {
+            self.error = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription
+        }
+    }
+
+    /// Just the ICCU, the BMS and the VCU.
+    private func quickScan() async {
+        guard let elm = obd.elm, !busy else { return }
+        error = nil
+        busy = true
+        progress = (0, Diagnostics.twelveVoltModules.count)
+        defer {
+            busy = false
+            progress = nil
+        }
+        do {
+            modules = try await Diagnostics(elm: elm).scanCodes(Diagnostics.twelveVoltModules) { i, n in await MainActor.run { progress = (i, n) } }
+            emission = []
+            lastScan = .twelveVolt
+            readAt = Date()
         } catch {
             self.error = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription
         }
@@ -148,7 +265,7 @@ struct TroubleCodesView: View {
 
     private func clear(_ ecus: [ECU], emission clearEmission: Bool = false) async {
         guard let elm = obd.elm else { return }
-        if let kmh = await speed(elm), kmh > 0 {
+        if let kmh = await obd.speedNow(), kmh > 0 {
             error = "Stop the car before clearing codes."
             return
         }
@@ -157,7 +274,8 @@ struct TroubleCodesView: View {
         for ecu in ecus {
             do {
                 try await diag.clear(ecu)
-                codes[ecu.header] = (try? await diag.troubleCodes(ecu)) ?? []
+                let left = (try? await diag.troubleCodes(ecu)) ?? []
+                if let i = modules.firstIndex(where: { $0.ecu == ecu }) { modules[i].codes = left }
             } catch {
                 failed.append(ecu.name)
             }
@@ -169,7 +287,7 @@ struct TroubleCodesView: View {
             } catch {
                 emissionFailed = true
             }
-            if let found = try? await diag.emissionCodes() { emission = Self.merged(found) }
+            if let found = try? await diag.emissionCodes() { emission = found }
         }
         if !failed.isEmpty {
             error = "Couldn't clear: \(failed.joined(separator: ", ")). Some modules only clear with the car in ready mode."
@@ -183,37 +301,48 @@ struct TroubleCodesView: View {
     /// Brakes and stability (IEB/ESC), and airbags (SRS).
     private static let safety: Set<UInt16> = [0x7D1, 0x7D2]
 
-    /// The car's speed now: the live reading if it's from the last few seconds, else one fresh read.
-    /// Nil when the car doesn't say (some modules answer with no speed), so clearing isn't blocked forever.
-    private func speed(_ elm: ELM327) async -> Double? {
-        if obd.live, let last = obd.history["speed"]?.last, Date().timeIntervalSince(last.0) < 5 {
-            return last.1
-        }
-        guard let sensor = obd.sensor("speed"), let data = try? await elm.read(sensor.request) else { return nil }
-        return sensor.value(from: data)
-    }
-
     /// The emission codes, or nil with `error` set when the car didn't answer.
     private func readEmission(_ diag: Diagnostics) async -> [TroubleCode]? {
         do {
-            return Self.merged(try await diag.emissionCodes())
+            return try await diag.emissionCodes()
         } catch {
             self.error = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription
             return nil
         }
     }
+}
 
-    /// A fault that is both stored (mode 03) and pending (mode 07) comes back twice: one row, both states.
-    private static func merged(_ list: [TroubleCode]) -> [TroubleCode] {
-        var out: [TroubleCode] = []
-        for code in list {
-            if let i = out.firstIndex(where: { $0.code == code.code }) {
-                out[i].status |= code.status
-            } else {
-                out.append(code)
+/// The code list as text, to save to Files or send.
+private struct CodeListSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let text: String
+    @State private var file: URL?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .navigationTitle("Code list")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if let file { ShareLink(item: file) { Label("Save or share", systemImage: "square.and.arrow.up") } }
+                }
+            }
+            .task {
+                let f = DateFormatter()
+                f.locale = Locale(identifier: "en_GB")
+                f.dateFormat = "yyyy-MM-dd HHmm"
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("Trouble codes \(f.string(from: Date())).txt")
+                if (try? Data(text.utf8).write(to: url, options: .atomic)) != nil { file = url }
             }
         }
-        return out
     }
 }
 
@@ -228,11 +357,11 @@ private struct CodeRow: View {
                     .foregroundStyle(code.isActive ? .red : .orange)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(code.displayCode).font(.body.monospaced().weight(.semibold))
-                    Text(code.meaning ?? "\(code.system) fault (manufacturer-specific)")
+                    Text(code.meaning ?? TroubleCode.unknownMeaning)
                         .font(.subheadline)
-                    Text(code.stateText.capitalizingFirst)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(code.activityText)
+                        .font(.caption.weight(code.isActive ? .semibold : .regular))
+                        .foregroundStyle(code.isActive ? .red : .secondary)
                 }
             }
         }
@@ -255,11 +384,10 @@ private struct CodeDetail: View {
                     LabeledContent("System", value: code.system)
                     LabeledContent("Module", value: ECU.named(code.ecuHeader).name)
                     LabeledContent("Status", value: code.stateText.capitalizingFirst)
-                    if let meaning = code.meaning {
-                        Text(meaning)
-                    }
+                    LabeledContent("Now", value: code.activityText)
+                    Text(code.meaning ?? TroubleCode.unknownMeaning)
                 } footer: {
-                    Text("Codes starting P1, C1, B1 and U1–U3 are the manufacturer's own; a dealer has the full descriptions. Searching for your car's model with \"\(code.code)\" finds owners' experiences.")
+                    Text("A dealer has the full descriptions. Searching for your car's model with \"\(code.code)\" finds owners' experiences.")
                 }
                 if !code.raw.isEmpty {
                     Section {
@@ -309,13 +437,16 @@ struct ModulesView: View {
     @State private var pids: [UInt8] = []
     @State private var progress: (Int, Int)?
     @State private var done = false
+    @State private var error: String?
+    @State private var confirmScan = false
+    @State private var speedUnknown = false
 
     var body: some View {
         List {
             NotConnectedHint()
             Section {
                 Button {
-                    Task { await read() }
+                    Task { await ask() }
                 } label: {
                     HStack {
                         Label(done ? "Read Again" : "Read Modules", systemImage: "cpu")
@@ -326,6 +457,9 @@ struct ModulesView: View {
                 .disabled(obd.carState != .connected || progress != nil)
                 if let progress {
                     ProgressView(value: Double(progress.0), total: Double(max(progress.1, 1)))
+                }
+                if let error {
+                    Text(error).foregroundStyle(.orange).font(.footnote)
                 }
                 if let adapter = obd.adapterVersion {
                     LabeledContent("Adapter", value: adapter)
@@ -365,6 +499,22 @@ struct ModulesView: View {
             }
         }
         .navigationTitle("Modules & VIN")
+        .confirmationDialog("Is the car parked?", isPresented: $confirmScan, titleVisibility: .visible) {
+            Button("It's parked: read every module") { Task { await read() } }
+        } message: {
+            Text((speedUnknown ? ScanSafety.speedUnknown + " " : "") + ScanSafety.before + "\n\n" + ScanSafety.warnings)
+        }
+    }
+
+    private func ask() async {
+        error = nil
+        let kmh = await obd.speedNow()
+        if let kmh, kmh > 0 {
+            error = ScanSafety.moving
+            return
+        }
+        speedUnknown = kmh == nil
+        confirmScan = true
     }
 
     private func read() async {

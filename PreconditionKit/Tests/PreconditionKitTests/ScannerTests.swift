@@ -103,7 +103,7 @@ final class ScannerTests: XCTestCase {
     // MARK: Diagnostics
 
     func testScanReadAndClearTroubleCodes() async throws {
-        let diag = Diagnostics(elm: elm)
+        let diag = Diagnostics(elm: elm, pause: { _ in })
         let found = try await diag.scan()
         XCTAssertEqual(Set(found.map(\.header)), adapter.car.modules)
         XCTAssertEqual(found.first?.name, "Battery management (BMS)")
@@ -137,7 +137,7 @@ final class ScannerTests: XCTestCase {
     }
 
     func testIdentifiersVinAndSupportedPIDs() async throws {
-        let diag = Diagnostics(elm: elm)
+        let diag = Diagnostics(elm: elm, pause: { _ in })
         try await elm.initialise()
         let identity = await diag.identity(ECU.named(0x7E4))
         XCTAssertEqual(identity.fields.first?.0, "VIN")

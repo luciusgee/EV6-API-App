@@ -40,6 +40,10 @@ public struct ECU: Identifiable, Hashable, Sendable {
         ECU(0x7A3, "Driver's seat"),
     ]
 
+    /// Brakes and stability, and power steering: asked gently, with pauses, as warnings on the dash have
+    /// followed scans of these on some cars.
+    public var needsGentleScan: Bool { header == 0x7D1 || header == 0x7D4 }
+
     public static func named(_ header: UInt16) -> ECU {
         egmp.first { $0.header == header } ?? ECU(header, String(format: "Module 0x%03X", header))
     }
@@ -55,10 +59,24 @@ public struct TroubleCode: Identifiable, Hashable, Codable, Sendable {
     public var status: UInt8
     public var ecuHeader: UInt16
     public var raw: [UInt8]
+    public var source: Source
 
-    public var id: String { "\(ecuHeader)-\(code)-\(failureType)" }
+    /// Where the code was read.
+    public enum Source: String, Codable, Sendable {
+        /// The module's own list (UDS 19 02), which says what's active.
+        case module
+        /// Standard OBD-II stored and pending codes (modes 03 and 07).
+        case emission
+        /// OBD-II permanent codes (mode 0A). The car clears these itself once it's satisfied the fault has
+        /// gone; nothing else can.
+        case permanent
+    }
 
-    public init(code: String, failureType: UInt8 = 0, status: UInt8 = 0x08, ecuHeader: UInt16, raw: [UInt8] = []) {
+    public var id: String { "\(source.rawValue)-\(ecuHeader)-\(code)-\(failureType)" }
+    public var isClearable: Bool { source != .permanent }
+
+    public init(code: String, failureType: UInt8 = 0, status: UInt8 = 0x08, ecuHeader: UInt16, raw: [UInt8] = [], source: Source = .module) {
+        self.source = source
         self.code = code
         self.failureType = failureType
         self.status = status
@@ -73,7 +91,22 @@ public struct TroubleCode: Identifiable, Hashable, Codable, Sendable {
     public var isConfirmed: Bool { status & 0x08 != 0 }
     public var turnsOnWarningLight: Bool { status & 0x80 != 0 }
 
+    /// Whether the fault is there now, in plain words.
+    public var activityText: String {
+        switch source {
+        case .permanent: return "Permanent: only the car can clear it"
+        case .emission: return isConfirmed ? "Stored" + (isPending ? " and pending" : "") + ". This list doesn't say if it's active" : "Pending: seen, not yet confirmed"
+        case .module:
+            if isActive { return "Active now" }
+            if isConfirmed { return "Stored, not active now" }
+            return isPending ? "Pending: seen, not yet confirmed" : "In the history, not active now"
+        }
+    }
+
+    public static let unknownMeaning = "Meaning unknown: ask a dealer to look it up"
+
     public var stateText: String {
+        if source == .permanent { return "permanent" }
         var parts: [String] = []
         if isActive { parts.append("active now") }
         if isConfirmed { parts.append("stored") }
@@ -154,6 +187,47 @@ public struct TroubleCode: Identifiable, Hashable, Codable, Sendable {
     ]
 }
 
+extension TroubleCode {
+    /// Lenient: codes saved before `source` existed came from a module.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try c.decode(String.self, forKey: .code)
+        failureType = try c.decode(UInt8.self, forKey: .failureType)
+        status = try c.decode(UInt8.self, forKey: .status)
+        ecuHeader = try c.decode(UInt16.self, forKey: .ecuHeader)
+        raw = try c.decode([UInt8].self, forKey: .raw)
+        source = try c.decodeIfPresent(Source.self, forKey: .source) ?? .module
+    }
+
+    /// The list as plain text, to save before clearing or send to a dealer. The VIN is masked.
+    public static func report(_ codes: [TroubleCode], unreadable: [ECU] = [], car: String, vin: String?, at: Date, timeZone: TimeZone = .current) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.timeZone = timeZone
+        f.dateFormat = "d MMMM yyyy, HH:mm"
+        var lines = ["Trouble codes", "\(car), VIN \(vin.map(VIN.masked) ?? "not read")", "Read \(f.string(from: at))", ""]
+        if codes.isEmpty { lines += ["No trouble codes.", ""] }
+        var order: [String] = []
+        var groups: [String: [TroubleCode]] = [:]
+        for c in codes {
+            let title = c.source == .module ? ECU.named(c.ecuHeader).name : c.source == .emission ? "Emission codes (OBD-II)" : "Permanent codes (OBD-II)"
+            if groups[title] == nil { order.append(title) }
+            groups[title, default: []].append(c)
+        }
+        for title in order {
+            lines.append(title)
+            for c in groups[title] ?? [] {
+                lines.append("  \(c.displayCode)  \(c.meaning ?? unknownMeaning)")
+                lines.append("    \(c.activityText)")
+            }
+            lines.append("")
+        }
+        if !unreadable.isEmpty { lines += ["Answered but wouldn't give codes: " + unreadable.map(\.name).joined(separator: ", "), ""] }
+        lines.append("Read over OBD with a consumer adapter. Not a manufacturer's diagnosis.")
+        return lines.joined(separator: "\n") + "\n"
+    }
+}
+
 /// Identity strings an ECU reports (UDS F1xx identifiers).
 public struct ECUIdentity: Hashable, Sendable {
     public var ecu: ECU
@@ -169,10 +243,15 @@ public struct ECUIdentity: Hashable, Sendable {
 /// Finding modules, reading and clearing trouble codes, and reading identifiers.
 public struct Diagnostics: Sendable {
     let elm: ELM327
+    let pause: @Sendable (Double) async -> Void
 
-    public init(elm: ELM327) {
+    public init(elm: ELM327, pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }) {
         self.elm = elm
+        self.pause = pause
     }
+
+    /// Before and after each request to a brake or steering module, s.
+    public static let gentlePause = 0.5
 
     /// The modules that answer, from `candidates`.
     public func scan(_ candidates: [ECU] = ECU.egmp, progress: @Sendable (Int, Int) async -> Void = { _, _ in }) async throws -> [ECU] {
@@ -180,9 +259,41 @@ public struct Diagnostics: Sendable {
         var found: [ECU] = []
         for (i, ecu) in candidates.enumerated() {
             await progress(i + 1, candidates.count)
+            if ecu.needsGentleScan { await pause(Self.gentlePause) }
             if await elm.ping(ecu.header) { found.append(ecu) }
+            if ecu.needsGentleScan { await pause(Self.gentlePause) }
         }
         return found
+    }
+
+    /// One module's codes from a scan.
+    public struct ModuleCodes: Equatable, Sendable {
+        public var ecu: ECU
+        public var codes: [TroubleCode]
+        /// It answered, but wouldn't give its codes.
+        public var unreadable: Bool
+    }
+
+    /// Reads the codes of every module that answers, one request each. Throws when none answers.
+    public func scanCodes(_ candidates: [ECU] = ECU.egmp, progress: @Sendable (Int, Int) async -> Void = { _, _ in }) async throws -> [ModuleCodes] {
+        try await elm.initialiseIfNeeded()
+        var out: [ModuleCodes] = []
+        for (i, ecu) in candidates.enumerated() {
+            await progress(i + 1, candidates.count)
+            if ecu.needsGentleScan { await pause(Self.gentlePause) }
+            do {
+                out.append(ModuleCodes(ecu: ecu, codes: try await troubleCodes(ecu), unreadable: false))
+            } catch OBDError.notConnected {
+                throw OBDError.notConnected
+            } catch OBDError.noData, OBDError.timeout {
+                // Not fitted, or asleep.
+            } catch {
+                out.append(ModuleCodes(ecu: ecu, codes: [], unreadable: true))
+            }
+            if ecu.needsGentleScan { await pause(Self.gentlePause) }
+        }
+        if out.isEmpty { throw OBDError.noData }
+        return out
     }
 
     /// UDS 19 02: codes with any status bit set.
@@ -191,21 +302,22 @@ public struct Diagnostics: Sendable {
         return Self.parseUDS(data, ecu: ecu.header)
     }
 
-    /// Standard OBD-II: stored (mode 03) and pending (mode 07) emission codes from every ECU, each tagged
-    /// with the ECU that reported it (0x7E0…). A code both stored and pending comes back once, with both
-    /// status bits. NO DATA counts as "no codes" (some ECUs answer that way); throws only when neither
-    /// mode got any answer at all.
+    /// Standard OBD-II: stored (mode 03), pending (mode 07) and permanent (mode 0A) codes from every ECU,
+    /// each tagged with the ECU that reported it (0x7E0…). A code both stored and pending comes back once,
+    /// with both status bits; a permanent one is listed in its own right. NO DATA counts as "no codes" (some ECUs answer that way); throws only when no mode
+    /// got any answer at all.
     public func emissionCodes() async throws -> [TroubleCode] {
         var out: [TroubleCode] = []
         var answered = false
         var lastError: Error?
-        for (service, status) in [(UInt8(0x03), UInt8(0x08)), (0x07, 0x04)] {
+        for (service, status) in [(UInt8(0x03), UInt8(0x08)), (0x07, 0x04), (0x0A, 0x08)] {
+            let source: TroubleCode.Source = service == 0x0A ? .permanent : .emission
             do {
                 let replies = try await elm.readAll(OBDRequest(header: OBDRequest.broadcast, service: service))
                 answered = true
                 for ecu in replies.keys.sorted() {
-                    for code in Self.parseOBD(replies[ecu] ?? [], status: status, ecu: ecu) {
-                        if let i = out.firstIndex(where: { $0.code == code.code && $0.ecuHeader == code.ecuHeader }) {
+                    for code in Self.parseOBD(replies[ecu] ?? [], status: status, ecu: ecu, source: source) {
+                        if let i = out.firstIndex(where: { $0.id == code.id }) {
                             out[i].status |= code.status
                         } else {
                             out.append(code)
@@ -213,7 +325,8 @@ public struct Diagnostics: Sendable {
                     }
                 }
             } catch OBDError.noData {
-                answered = true
+                // Many cars don't offer mode 0A, so silence there says nothing about the others.
+                if source != .permanent { answered = true }
             } catch {
                 lastError = error
             }
@@ -273,6 +386,7 @@ public struct Diagnostics: Sendable {
     public func identity(_ ecu: ECU) async -> ECUIdentity {
         var fields: [(String, String)] = []
         for (did, name) in Self.identifiers {
+            if ecu.needsGentleScan { await pause(Self.gentlePause) }
             guard let data = try? await elm.read(OBDRequest(header: ecu.header, did: did)) else { continue }
             let text = Self.text(data)
             if !text.isEmpty { fields.append((name, text)) }
@@ -326,8 +440,8 @@ public struct Diagnostics: Sendable {
         return out
     }
 
-    /// After `43`/`47`: optionally a count byte, then 2 bytes per code.
-    public static func parseOBD(_ data: [UInt8], status: UInt8, ecu: UInt16 = OBDRequest.broadcast) -> [TroubleCode] {
+    /// After `43`/`47`/`4A`: optionally a count byte, then 2 bytes per code.
+    public static func parseOBD(_ data: [UInt8], status: UInt8, ecu: UInt16 = OBDRequest.broadcast, source: TroubleCode.Source = .emission) -> [TroubleCode] {
         var bytes = data
         // CAN adds a count byte, so the length is odd.
         if bytes.count % 2 == 1 { bytes.removeFirst() }
@@ -335,7 +449,7 @@ public struct Diagnostics: Sendable {
         var i = 0
         while i + 1 < bytes.count {
             if bytes[i] != 0 || bytes[i + 1] != 0 {
-                out.append(TroubleCode(code: TroubleCode.sae(bytes[i], bytes[i + 1]), status: status, ecuHeader: ecu))
+                out.append(TroubleCode(code: TroubleCode.sae(bytes[i], bytes[i + 1]), status: status, ecuHeader: ecu, source: source))
             }
             i += 2
         }

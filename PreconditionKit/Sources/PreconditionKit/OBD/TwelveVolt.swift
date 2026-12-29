@@ -185,7 +185,7 @@ public struct TwelveVoltSample: Equatable, Sendable {
 
     /// The live sensors a sample needs.
     public static let sensorIDs = CarPower.sensorIDs
-        + ["aux12Volts", "aux12Amps", "aux12Soc", "aux12Temp", "ldcVolts", "ldcAmps", "ldcTemp", "carLoad12", "bms12Volts", "vcu12Volts"]
+        + ICCU.sensors(ICCU.ldc).map(\.id) + ["bms12Volts", "vcu12Volts"]
 }
 
 /// Cutting readings at their gaps.
@@ -208,7 +208,10 @@ public enum Gaps {
 /// One visit to the car, kept for the trend.
 public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
     public var id = UUID()
+    /// When these readings were taken.
     public var date: Date
+    /// When the car went into this state; nil in snapshots from before this was kept.
+    public var since: Date?
     /// The car's VIN, or its model when it gave none.
     public var car: String
     public var power: CarPower
@@ -272,6 +275,43 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
     public var isLowAtRest: Bool {
         guard power.isOff, rested == true, let volts, batteryVolts != nil || portCalibrated == true else { return false }
         return volts <= TwelveVoltLimits.lowVolts
+    }
+}
+
+/// Which history entry a reading belongs to. Each stretch in one state is its own entry, and so is each
+/// verdict within it, so what was true while driving is never overwritten by what came after.
+public struct VisitLog: Sendable {
+    private var state: CarPower?
+    private var since: Date?
+    private var ids: [String: UUID] = [:]
+    /// Every entry made on this connection.
+    public private(set) var all: Set<UUID> = []
+
+    /// A state must hold this long to be an entry, s: a flicker isn't a visit.
+    public static let settles = 10.0
+    private static let unjudged = "unjudged"
+
+    public init() {}
+
+    /// Nil when this reading isn't worth keeping: the state is unknown or has only just changed, or a
+    /// stretch already judged can't be judged just now.
+    public mutating func entry(power: CarPower, verdict: TwelveVoltAnalysis.Verdict, at: Date) -> (id: UUID, since: Date)? {
+        // Not knowing for a moment doesn't mean anything changed.
+        guard power != .unknown else { return nil }
+        if power != state {
+            state = power
+            since = at
+            ids = [:]
+        }
+        guard let since, at.timeIntervalSince(since) >= Self.settles else { return nil }
+        let judged = verdict != .cantTell
+        if !judged, ids.keys.contains(where: { $0 != Self.unjudged }) { return nil }
+        let key = judged ? verdict.rawValue : Self.unjudged
+        // A stretch that couldn't be judged at first is the same one once it can.
+        let id = ids[key] ?? (judged ? ids.removeValue(forKey: Self.unjudged) : nil) ?? UUID()
+        ids[key] = id
+        all.insert(id)
+        return (id, since)
     }
 }
 

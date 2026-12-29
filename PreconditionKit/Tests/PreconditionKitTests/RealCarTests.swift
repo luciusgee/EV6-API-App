@@ -152,6 +152,64 @@ final class RealCarTests: XCTestCase {
         XCTAssertNil(test.evidenceVolts)
     }
 
+    // MARK: History
+
+    /// Driving from 8:24 pm at 14.3 V, then parked at 12.0 V. The history showed one entry: "8:24 pm, Off, 12.0 V".
+    func testEachStateIsItsOwnEntry() throws {
+        var log = VisitLog()
+        var list: [TwelveVoltSnapshot] = []
+        func read(_ s: Double, _ power: CarPower, _ volts: Double, _ verdict: TwelveVoltAnalysis.Verdict) {
+            let at = t0.addingTimeInterval(s)
+            guard let e = log.entry(power: power, verdict: verdict, at: at) else { return }
+            var snapshot = TwelveVoltSnapshot(date: at, car: "x", sample: TwelveVoltSample(at: at, power: power, bmsVolts: volts), rested: nil, verdict: verdict)
+            snapshot.id = e.id
+            snapshot.since = e.since
+            list = TwelveVoltSnapshot.adding(snapshot, to: list)
+        }
+        for i in 0...60 { read(Double(i * 20), i % 9 == 4 ? .unknown : .ready, 14.3, i < 2 ? .cantTell : .chargingNormally) }
+        for i in 0...15 { read(1200 + Double(i + 1) * 15, .awake, 12.0, .lowNotRested) }
+        for i in 0...5 { read(1500 + Double(i) * 15, .ready, 14.4, .chargingNormally) }
+
+        XCTAssertEqual(list.map(\.power), [.ready, .awake, .ready], "driven again is a new entry")
+        XCTAssertEqual(list.map(\.verdict), [.chargingNormally, .lowNotRested, .chargingNormally])
+        XCTAssertEqual(list[0].volts, 14.3)
+        XCTAssertEqual(list[0].since, t0)
+        XCTAssertEqual(list[0].date, t0.addingTimeInterval(1200), "the time of the reading shown")
+        XCTAssertEqual(list[1].volts, 12.0)
+        XCTAssertEqual(list[1].since, t0.addingTimeInterval(1215))
+        XCTAssertEqual(log.all, Set(list.map(\.id)))
+        XCTAssertEqual(try JSONDecoder().decode(TwelveVoltSnapshot.self, from: JSONEncoder().encode(list[0])), list[0])
+    }
+
+    func testAFlickerIsNoEntryAndAVerdictIsKept() {
+        var log = VisitLog()
+        XCTAssertNil(log.entry(power: .ready, verdict: .chargingNormally, at: t0))
+        XCTAssertNil(log.entry(power: .on, verdict: .cantTell, at: t0.addingTimeInterval(5)))
+        XCTAssertNil(log.entry(power: .ready, verdict: .chargingNormally, at: t0.addingTimeInterval(8)))
+        let good = log.entry(power: .ready, verdict: .chargingNormally, at: t0.addingTimeInterval(20))
+        let bad = log.entry(power: .ready, verdict: .notCharging, at: t0.addingTimeInterval(90))
+        XCTAssertNotNil(good)
+        XCTAssertNotEqual(good?.id, bad?.id, "a fault is never overwritten")
+        XCTAssertNil(log.entry(power: .ready, verdict: .cantTell, at: t0.addingTimeInterval(95)))
+        XCTAssertEqual(log.entry(power: .ready, verdict: .notCharging, at: t0.addingTimeInterval(120))?.id, bad?.id)
+    }
+
+    // MARK: What the screen reads
+
+    /// The main battery's voltage went missing when READY stopped using it.
+    func testTheScreenReadsEverythingItShows() {
+        let sensors = EGMPSensors.all.filter { TwelveVoltSample.sensorIDs.contains($0.id) }
+        var v = Sensor.decode(sensors, request: ICCU.ldc, data: ICCUTests.charging)
+        XCTAssertEqual(v.count, ICCU.sensors(ICCU.ldc).count)
+        v.merge(Sensor.decode(sensors, request: EGMP.bmsMain, data: Self.driving)) { $1 }
+        let sample = TwelveVoltSample(at: t0, values: v, portVolts: nil)
+        XCTAssertEqual(sample.iccu?.ldcInputVolts ?? 0, 693.7, accuracy: 0.01)
+        XCTAssertEqual(sample.iccu, ICCU.decode(ICCUTests.charging), "nothing the ICCU gives is dropped on the way")
+        XCTAssertEqual(sample.bmsVolts ?? 0, 14.4, accuracy: 0.01)
+        XCTAssertEqual(sample.power, .ready)
+        for id in CarPower.sensorIDs { XCTAssertTrue(TwelveVoltSample.sensorIDs.contains(id), id) }
+    }
+
     // MARK: Rested, or recently charging
 
     private func judge(_ volts: Double, _ power: CarPower = .asleep, offFor: Double? = 8 * 3600, chargedAgo: Double? = nil, failed: Double? = nil) -> TwelveVoltAnalysis {

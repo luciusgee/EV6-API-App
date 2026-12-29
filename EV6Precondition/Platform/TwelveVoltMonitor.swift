@@ -135,9 +135,7 @@ final class TwelveVoltMonitor {
     /// The connection the samples belong to.
     @ObservationIgnored private var session: ELM327?
     @ObservationIgnored private var sessionIsDemo = false
-    /// This connection's snapshots, by what the car was doing and the verdict: a new verdict is a new
-    /// entry, so evidence isn't overwritten.
-    @ObservationIgnored private var snapshotIDs: [String: UUID] = [:]
+    @ObservationIgnored private var visits = VisitLog()
     @ObservationIgnored private var offSnapshot: UUID?
     @ObservationIgnored private var savedAt: Date?
     @ObservationIgnored private var probedAt: Date?
@@ -197,7 +195,7 @@ final class TwelveVoltMonitor {
         lastSeenDemo = sessionIsDemo
         loadCalibration()
         loadMarks()
-        snapshotIDs = [:]
+        visits = VisitLog()
         offSnapshot = nil
         savedAt = nil
         probedAt = nil
@@ -313,31 +311,28 @@ final class TwelveVoltMonitor {
         analysis = TwelveVoltAnalysis(
             samples: samples, now: Date(), offFor: rest.seconds, chargedAgo: chargedAgo,
             failedStartAgo: failedStart.map { Date().timeIntervalSince($0) }, codes: codes, silentModules: silentModules,
-            history: history.filter { !snapshotIDs.values.contains($0.id) },
+            history: history.filter { !visits.all.contains($0.id) },
             startLowestVolts: startTest?.evidenceVolts, iccuUnsupported: iccuUnsupported
         )
     }
 
-    /// Keeps this visit's snapshots, every quarter of a minute once there's a trend. A visit that couldn't
-    /// be judged is replaced once it can be. Never the demo car's.
+    /// Keeps this visit in the history, up to date with the latest reading and its time. Never the demo
+    /// car's.
     private func save(_ sample: TwelveVoltSample, force: Bool = false) {
-        guard !sessionIsDemo, session === obd.elm, let analysis, sample.power != .unknown || analysis.verdict != .cantTell, samples.count >= 5 else { return }
-        guard force || Date().timeIntervalSince(savedAt ?? .distantPast) >= 15 else { return }
-        let judged = analysis.verdict != .cantTell
-        let unjudgedKey = sample.power.rawValue
-        let key = judged ? "\(unjudgedKey)-\(analysis.verdict.rawValue)" : unjudgedKey
-        if !judged, snapshotIDs.keys.contains(where: { $0.hasPrefix(unjudgedKey + "-") }) { return }
-        savedAt = Date()
-        let id = snapshotIDs[key] ?? (judged ? snapshotIDs.removeValue(forKey: unjudgedKey) : nil) ?? UUID()
-        snapshotIDs[key] = id
-        if sample.power.isOff { offSnapshot = id }
-        let before = store.snapshots.first { $0.id == id }
+        guard !sessionIsDemo, session === obd.elm, let analysis, sample.volts != nil else { return }
+        // Every reading is shown to the log, so it sees each change of state when it happens.
+        guard let entry = visits.entry(power: sample.power, verdict: analysis.verdict, at: sample.at) else { return }
+        let before = store.snapshots.first { $0.id == entry.id }
+        guard force || before == nil || sample.at.timeIntervalSince(savedAt ?? .distantPast) >= 15 else { return }
+        savedAt = sample.at
+        if sample.power.isOff { offSnapshot = entry.id }
         let rested: Bool? = sample.power.isOff ? (rest == .notSure ? nil : TwelveVoltAnalysis.isRested(sample.power, offFor: rest.seconds, chargedAgo: chargedAgo)) : nil
         var snapshot = TwelveVoltSnapshot(
-            date: before?.date ?? sample.at, car: car, sample: sample, rested: rested, verdict: analysis.verdict,
+            date: sample.at, car: car, sample: sample, rested: rested, verdict: analysis.verdict,
             startLowestVolts: before?.startLowestVolts, odometerKm: obd.latest["odometer"] ?? before?.odometerKm
         )
-        snapshot.id = id
+        snapshot.id = entry.id
+        snapshot.since = entry.since
         snapshot.recentlyCharged = chargedAgo.map { $0 < TwelveVoltLimits.restedAfter } ?? false
         store.upsert(snapshot)
     }

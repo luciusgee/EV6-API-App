@@ -316,6 +316,7 @@ struct TwelveVoltFigures: View {
                 row("Battery charge", r.batterySocPercent.map { String(format: "%.0f%%", $0) } ?? "–")
                 row("Battery temperature", r.batteryTempC.map { String(format: "%.0f °C", $0) } ?? "–")
                 row("ICCU output", "\(volts(r.ldcVolts)), \(amps(r.ldcAmps))")
+                row("ICCU input (main battery)", r.ldcInputVolts.map { String(format: "%.0f V", $0) } ?? "–")
                 row("ICCU temperature", r.ldcTempC.map { String(format: "%.0f °C", $0) } ?? "–")
                 row("Car's 12 V load", amps(r.carLoadAmps))
             } else {
@@ -469,7 +470,7 @@ struct TwelveVoltHistory: View {
             ForEach(history.suffix(rows).reversed()) { s in
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(s.date.formatted(date: .abbreviated, time: .shortened)).font(.subheadline)
+                        Text(when(s)).font(.subheadline)
                         Text(detail(s)).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -481,6 +482,13 @@ struct TwelveVoltHistory: View {
                 .accessibilityElement(children: .combine)
             }
         }
+    }
+
+    /// The stretch it was in this state, ending at the time of the readings shown.
+    private func when(_ s: TwelveVoltSnapshot) -> String {
+        guard let since = s.since, s.date.timeIntervalSince(since) >= 60 else { return s.date.formatted(date: .abbreviated, time: .shortened) }
+        let sameDay = Calendar.current.isDate(since, inSameDayAs: s.date)
+        return since.formatted(date: .abbreviated, time: .shortened) + " – " + s.date.formatted(date: sameDay ? .omitted : .abbreviated, time: .shortened)
     }
 
     private func detail(_ s: TwelveVoltSnapshot) -> String {

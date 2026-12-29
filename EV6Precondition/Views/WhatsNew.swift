@@ -23,6 +23,10 @@ enum WhatsNew {
     }
 
     static let releases: [Release] = [
+        Release(number: 8, title: "History that tells the truth", items: [
+            Item("clock.arrow.circlepath", "A new entry when the car changes", "Driving, charging and off are each kept as their own entry, with the time of the readings shown. Before, a later reading could appear under an earlier time."),
+            Item("bolt.batteryblock", "Main battery voltage is back", "Where the power goes shows the voltage going into the ICCU again."),
+        ]),
         Release(number: 7, title: "Rested, or just charged?", items: [
             Item("clock.badge.exclamationmark", "Low, but not rested", "A low reading with the car awake or just used says to check again after a few hours, instead of calling the battery low."),
             Item("bolt.badge.clock", "Recently charging", "Charging and driving top up the 12 V battery, so a good reading soon after isn't called healthy. The app notices when it can, and you can mark charging it didn't see."),

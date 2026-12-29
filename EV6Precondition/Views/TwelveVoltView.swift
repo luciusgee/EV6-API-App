@@ -99,6 +99,8 @@ struct TwelveVoltView: View {
     @State private var sharing = false
     @State private var showingAdapters = false
     @State private var confirmDelete = false
+    /// Two tabs can each have this screen open: each asks for itself.
+    @State private var id = UUID().uuidString
 
     var body: some View {
         ScrollView {
@@ -115,7 +117,7 @@ struct TwelveVoltView: View {
                 }
                 if let analysis = monitor.analysis {
                     TwelveVoltVerdictCard(analysis: analysis)
-                    if monitor.latest?.power.isOff == true { restQuestion }
+                    if monitor.latest?.power == .asleep { restQuestion }
                 }
                 if obd.adapterConnected {
                     Card("Now") { TwelveVoltFigures(sample: monitor.latest, iccu: obd.iccu, portUnsupported: monitor.portUnsupported) }
@@ -156,14 +158,16 @@ struct TwelveVoltView: View {
                     .disabled(monitor.analysis == nil && monitor.history.isEmpty)
             }
         }
-        .liveSensors((TwelveVoltSample.sensorIDs + ["odometer"]).filter { obd.sensor($0) != nil }, screen: "twelve-volt")
+        .liveSensors((TwelveVoltSample.sensorIDs + ["odometer"]).filter { obd.sensor($0) != nil }, screen: "twelve-volt-\(id)")
         .onAppear {
-            monitor.want("screen", every: 1)
-            ScreenAwake.hold("twelve-volt")
+            monitor.want(id, every: 1)
+            ScreenAwake.hold(id)
         }
         .onDisappear {
-            monitor.release("screen")
-            ScreenAwake.release("twelve-volt")
+            monitor.release(id)
+            ScreenAwake.release(id)
+            // It holds off all other live data, so it can't be left running unseen.
+            if monitor.startTestRunning { monitor.closeStartTest() }
         }
         .sheet(isPresented: $sharing) { TwelveVoltReportSheet() }
         .sheet(isPresented: $showingAdapters) { AdapterPicker(link: obd.link) }
@@ -190,7 +194,12 @@ struct TwelveVoltView: View {
         if let list = monitor.codes {
             let related = list.filter(\.concernsTwelveVolt)
             if related.isEmpty {
-                Text("None in the ICCU, battery and vehicle control modules.").font(.subheadline)
+                Text(monitor.silentModules.isEmpty ? "None in the ICCU, battery and vehicle control modules." : "None in the modules that answered.").font(.subheadline)
+            }
+            if !monitor.silentModules.isEmpty {
+                Label("No answer from: " + monitor.silentModules.joined(separator: ", "), systemImage: "questionmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
             }
             ForEach(related) { code in
                 VStack(alignment: .leading, spacing: 2) {
@@ -460,9 +469,9 @@ private struct StartUpTestSection: View {
                             .tint(.green)
                             .foregroundStyle(Color.black)
                     }
-                    Button("Stop the test", role: .cancel) { monitor.cancelStartTest() }.buttonStyle(.bordered)
+                    Button("Stop the test", role: .cancel) { monitor.closeStartTest() }.buttonStyle(.bordered)
                 } else {
-                    Button("Done") { monitor.cancelStartTest() }.buttonStyle(.bordered)
+                    Button("Done") { monitor.closeStartTest() }.buttonStyle(.bordered)
                 }
             } else {
                 Text("Watches the 12 V battery as the car starts. Connect with the car off, begin the test, then press the brake and Start when asked. Stay in Park.")
@@ -490,6 +499,7 @@ private struct StartUpTestSection: View {
         case .waiting: return "Now press the brake and Start."
         case .starting: return "Starting… waiting for READY."
         case .settling: return "READY. Watching the voltage for a minute."
+        case .noStart: return "No start seen. Begin again when you're ready."
         case .finished: return test.settledVolts == nil ? "READY didn't show within two minutes." : "Finished."
         }
     }

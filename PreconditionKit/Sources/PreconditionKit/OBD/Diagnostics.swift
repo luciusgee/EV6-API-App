@@ -199,14 +199,15 @@ extension TroubleCode {
         source = try c.decodeIfPresent(Source.self, forKey: .source) ?? .module
     }
 
-    /// The list as plain text, to save before clearing or send to a dealer. The VIN is masked.
-    public static func report(_ codes: [TroubleCode], unreadable: [ECU] = [], car: String, vin: String?, at: Date, timeZone: TimeZone = .current) -> String {
+    /// The list as plain text, to save before clearing or send to a dealer. `asked` says what the scan
+    /// covered, `missed` what it couldn't read. The VIN is masked.
+    public static func report(_ codes: [TroubleCode], asked: String, missed: [String] = [], car: String, vin: String?, at: Date, timeZone: TimeZone = .current) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_GB")
         f.timeZone = timeZone
         f.dateFormat = "d MMMM yyyy, HH:mm"
-        var lines = ["Trouble codes", "\(car), VIN \(vin.map(VIN.masked) ?? "not read")", "Read \(f.string(from: at))", ""]
-        if codes.isEmpty { lines += ["No trouble codes.", ""] }
+        var lines = ["Trouble codes", "\(car), VIN \(vin.map(VIN.masked) ?? "not read")", "Read \(f.string(from: at))", "Asked: \(asked)", ""]
+        if codes.isEmpty { lines += ["No trouble codes in what was read.", ""] }
         var order: [String] = []
         var groups: [String: [TroubleCode]] = [:]
         for c in codes {
@@ -222,7 +223,7 @@ extension TroubleCode {
             }
             lines.append("")
         }
-        if !unreadable.isEmpty { lines += ["Answered but wouldn't give codes: " + unreadable.map(\.name).joined(separator: ", "), ""] }
+        if !missed.isEmpty { lines += ["Couldn't be read: " + missed.joined(separator: ", "), ""] }
         lines.append("Read over OBD with a consumer adapter. Not a manufacturer's diagnosis.")
         return lines.joined(separator: "\n") + "\n"
     }
@@ -285,9 +286,10 @@ public struct Diagnostics: Sendable {
                 out.append(ModuleCodes(ecu: ecu, codes: try await troubleCodes(ecu), unreadable: false))
             } catch OBDError.notConnected {
                 throw OBDError.notConnected
-            } catch OBDError.noData, OBDError.timeout {
+            } catch OBDError.noData, OBDError.timeout, OBDError.busError(_) {
                 // Not fitted, or asleep.
             } catch {
+                // Refused, or garbled.
                 out.append(ModuleCodes(ecu: ecu, codes: [], unreadable: true))
             }
             if ecu.needsGentleScan { await pause(Self.gentlePause) }
@@ -337,24 +339,6 @@ public struct Diagnostics: Sendable {
 
     /// The modules behind the 12 V battery and charging.
     public static let twelveVoltModules: [ECU] = [ICCU.header, EGMP.bms, EGMPSensors.vcu].map(ECU.named)
-
-    /// Codes from just those modules, for a quick look. A module that doesn't answer is skipped; throws
-    /// when none does.
-    public func twelveVoltCodes() async throws -> [TroubleCode] {
-        var out: [TroubleCode] = []
-        var answered = false
-        var lastError: Error?
-        for ecu in Self.twelveVoltModules {
-            do {
-                out += try await troubleCodes(ecu)
-                answered = true
-            } catch {
-                lastError = error
-            }
-        }
-        if !answered { throw lastError ?? OBDError.noData }
-        return out
-    }
 
     /// Clears one module's codes (UDS 14 FFFFFF).
     public func clear(_ ecu: ECU) async throws {

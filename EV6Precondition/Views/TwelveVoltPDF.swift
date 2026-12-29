@@ -8,7 +8,7 @@ enum TwelveVoltPDF {
 
     static func make(
         analysis: TwelveVoltAnalysis?, sample: TwelveVoltSample?, iccu: ICCU.Availability?, samples: [TwelveVoltSample], startTest: StartUpTest?,
-        codes: [TroubleCode]?, history: [TwelveVoltSnapshot], car: String, vin: String?, odometerKm: Double?, miles: Bool, demo: Bool
+        codes: [TroubleCode]?, silentModules: [String], history: [TwelveVoltSnapshot], car: String, vin: String?, odometerKm: Double?, miles: Bool, demo: Bool
     ) -> URL? {
         var first: [AnyView] = [AnyView(CarCard(car: car, vin: vin, odometer: odometerKm.map { DisplayText.distance(km: $0, miles: miles) }))]
         if let analysis {
@@ -17,7 +17,7 @@ enum TwelveVoltPDF {
         var details: [AnyView] = []
         if let sample { details.append(AnyView(Card("Readings") { TwelveVoltFigures(sample: sample, iccu: iccu) })) }
         if samples.count > 2 { details.append(AnyView(Card("Voltage and current") { TwelveVoltTrend(samples: samples) })) }
-        details.append(AnyView(CodesCard(codes: codes)))
+        details.append(AnyView(CodesCard(codes: codes, silent: silentModules)))
         if let startTest, startTest.points.count > 2 {
             details.append(AnyView(Card("Start-up test (at the OBD port)") {
                 StartUpChart(test: startTest)
@@ -49,14 +49,16 @@ private struct CarCard: View {
 
 private struct CodesCard: View {
     let codes: [TroubleCode]?
+    let silent: [String]
 
     var body: some View {
         Card("Trouble codes (ICCU, battery and vehicle control)") {
             VStack(alignment: .leading, spacing: 6) {
                 if let codes {
-                    if codes.isEmpty { Text("None reported.") }
+                    if codes.isEmpty { Text(silent.isEmpty ? "None reported." : "None reported by the modules that answered.") }
+                    if !silent.isEmpty { Text("No answer from: " + silent.joined(separator: ", ")) }
                     ForEach(codes) { code in
-                        Text("\(code.displayCode) · \(code.meaning ?? "meaning unknown") · \(code.stateText) · \(ECU.named(code.ecuHeader).name)")
+                        Text("\(code.displayCode) · \(code.meaning ?? "meaning unknown") · \(code.activityText) · \(ECU.named(code.ecuHeader).name)")
                     }
                 } else {
                     Text("Not read.")
@@ -108,7 +110,7 @@ struct TwelveVoltReportSheet: View {
         let vin = prefs.vin.map { fullVIN ? $0 : VIN.masked($0) }
         pdf = TwelveVoltPDF.make(
             analysis: monitor.latest == nil ? nil : monitor.analysis, sample: monitor.latest, iccu: obd.iccu, samples: monitor.samples,
-            startTest: monitor.startTest, codes: monitor.codes, history: monitor.history, car: prefs.model.fullName, vin: vin,
+            startTest: monitor.startTest, codes: monitor.codes, silentModules: monitor.silentModules, history: monitor.history, car: prefs.model.fullName, vin: vin,
             odometerKm: obd.latest["odometer"] ?? monitor.history.last { $0.odometerKm != nil }?.odometerKm,
             miles: prefs.useMiles, demo: obd.demo != nil
         )

@@ -8,10 +8,12 @@ struct RawDataView: View {
     @Environment(OBDService.self) private var obd
     @Environment(Preferences.self) private var prefs
     @State private var search = ""
+    @State private var id = UUID().uuidString
     @State private var module: UInt16?
     @State private var changedOnly = false
     @State private var paused = false
     @State private var exports: [URL] = []
+    @State private var exporting = false
 
     private var requests: [OBDRequest] { RawData.requests(sensors: obd.sensors, egmp: prefs.platform == .egmp) }
 
@@ -63,24 +65,39 @@ struct RawDataView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     paused.toggle()
-                    obd.watchRaw(!paused, by: "raw-list")
+                    obd.watchRaw(!paused, by: "raw-list-\(id)")
                 } label: {
                     Label(paused ? "Resume" : "Pause", systemImage: paused ? "play.fill" : "pause.fill")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                if exports.isEmpty {
-                    Button { exports = export() } label: { Label("Export", systemImage: "square.and.arrow.up") }
-                        .disabled(obd.raw.isEmpty)
-                } else {
-                    ShareLink(items: exports) { Label("Share the export", systemImage: "square.and.arrow.up.fill") }
+                Button {
+                    exports = export()
+                    exporting = true
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
                 }
+                .disabled(obd.raw.isEmpty)
             }
         }
-        .onAppear { if !paused { obd.watchRaw(true, by: "raw-list") } }
-        .onChange(of: obd.carState) { _, state in if state == .connected, !paused { obd.watchRaw(true, by: "raw-list") } }
+        .sheet(isPresented: $exporting) {
+            NavigationStack {
+                List {
+                    ShareLink(items: exports) { Label("Share JSON and CSV", systemImage: "square.and.arrow.up") }
+                    Text("Every reply read so far, as it was when you tapped Export. Your VIN is masked.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .navigationTitle("Export raw data")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { exporting = false } } }
+            }
+            .presentationDetents([.medium])
+        }
+        .onAppear { if !paused { obd.watchRaw(true, by: "raw-list-\(id)") } }
+        .onChange(of: obd.carState) { _, state in if state == .connected, !paused { obd.watchRaw(true, by: "raw-list-\(id)") } }
         // A detail screen on top watches for itself.
-        .onDisappear { obd.watchRaw(false, by: "raw-list") }
+        .onDisappear { obd.watchRaw(false, by: "raw-list-\(id)") }
     }
 
     private func name(_ header: UInt16) -> String {
@@ -138,6 +155,7 @@ private struct RawReplyView: View {
     let request: OBDRequest
     @State private var paused = false
     @State private var copied = false
+    @State private var id = UUID().uuidString
     /// Which bytes each sensor reads only depends on the reply's length, so it's worked out when that changes.
     @State private var labels: [Int: [String]] = [:]
 
@@ -190,15 +208,15 @@ private struct RawReplyView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     paused.toggle()
-                    obd.watchRaw(!paused, by: "raw-reply")
+                    obd.watchRaw(!paused, by: "raw-reply-\(id)")
                 } label: {
                     Label(paused ? "Resume" : "Pause", systemImage: paused ? "play.fill" : "pause.fill")
                 }
             }
         }
         .onChange(of: record?.payload.count, initial: true) { if let record { relabel(record) } }
-        .onAppear { obd.watchRaw(true, by: "raw-reply") }
-        .onDisappear { obd.watchRaw(false, by: "raw-reply") }
+        .onAppear { obd.watchRaw(true, by: "raw-reply-\(id)") }
+        .onDisappear { obd.watchRaw(false, by: "raw-reply-\(id)") }
     }
 
     private func relabel(_ record: RawRecord) {

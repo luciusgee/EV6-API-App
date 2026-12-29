@@ -15,6 +15,12 @@ struct TroubleCodesView: View {
     @Environment(Preferences.self) private var prefs
     @State private var modules: [Diagnostics.ModuleCodes] = []
     @State private var emission: [TroubleCode] = []
+    /// The connection these codes came from: they're never shown, shared or cleared against another car.
+    @State private var session: ELM327?
+    @State private var car = ""
+    @State private var vin: String?
+    /// The emission codes couldn't be read in a full scan.
+    @State private var emissionMissed = false
     @State private var progress: (Int, Int)?
     @State private var busy = false
     @State private var lastScan: Scan?
@@ -119,14 +125,51 @@ struct TroubleCodesView: View {
             Text("Clearing doesn't fix anything: a real fault comes straight back, and a dealer can't see what was cleared. Permanent codes stay. The car must be switched on, and not driving.")
         }
         .sheet(isPresented: $sharing) {
-            CodeListSheet(text: TroubleCode.report(
-                all, unreadable: modules.filter(\.unreadable).map(\.ecu), car: (obd.demo != nil ? "DEMO " : "") + prefs.model.fullName,
-                vin: prefs.vin, at: readAt ?? Date()
-            ))
+            CodeListSheet(text: TroubleCode.report(all, asked: asked, missed: missed, car: car, vin: vin, at: readAt ?? Date()))
         }
+        .onChange(of: obd.elm.map { ObjectIdentifier($0) }) { if session !== obd.elm { reset() } }
         .sheet(item: $detail) { code in
             CodeDetail(code: code)
         }
+    }
+
+    private func reset() {
+        modules = []
+        emission = []
+        emissionMissed = false
+        lastScan = nil
+        readAt = nil
+        error = nil
+        sharing = false
+        detail = nil
+        confirmClear = nil
+        confirmClearAll = false
+    }
+
+    /// Remembers whose codes these are.
+    private func finished(_ scan: Scan, _ elm: ELM327) {
+        session = elm
+        car = (obd.demo != nil ? "DEMO " : "") + prefs.model.fullName
+        vin = prefs.vin
+        lastScan = scan
+        readAt = Date()
+    }
+
+    private var asked: String {
+        switch lastScan {
+        case .twelveVolt?: return "only the ICCU, battery and vehicle control modules"
+        case .generic?: return "OBD-II emission codes only"
+        default: return "every module the app knows (\(modules.count) answered), and OBD-II emission codes"
+        }
+    }
+
+    private var missed: [String] {
+        var out = modules.filter(\.unreadable).map(\.ecu.name)
+        if lastScan == .twelveVolt {
+            out += Diagnostics.twelveVoltModules.filter { ecu in !modules.contains { $0.ecu == ecu } }.map(\.name)
+        }
+        if emissionMissed { out.append("OBD-II emission codes") }
+        return out
     }
 
     private var recallBanner: some View {
@@ -188,7 +231,9 @@ struct TroubleCodesView: View {
         let count = n == 0 ? "No trouble codes" : "\(n) code\(n == 1 ? "" : "s")"
         switch lastScan {
         case .generic: return n == 0 ? "No emission trouble codes." : count + "."
-        case .twelveVolt: return count + " in the 12 V and charging modules. The other modules weren't asked."
+        case .twelveVolt:
+            return count + " in the 12 V and charging modules" + (missed.isEmpty ? "" : " that answered (no answer: \(missed.joined(separator: ", ")))")
+                + ". The other modules weren't asked."
         case .full: return count + " in \(modules.count) modules. " + ScanSafety.warnings
         }
     }
@@ -216,10 +261,9 @@ struct TroubleCodesView: View {
         modules = []
         emission = []
         lastScan = nil
-        guard let found = await readEmission(Diagnostics(elm: elm)) else { return }
+        guard let found = await readEmission(Diagnostics(elm: elm)), obd.elm === elm else { return }
         emission = found
-        lastScan = .generic
-        readAt = Date()
+        finished(.generic, elm)
     }
 
     private func fullScan() async {
@@ -234,10 +278,12 @@ struct TroubleCodesView: View {
         }
         do {
             let found = try await diag.scanCodes { i, n in await MainActor.run { progress = (i, n) } }
+            let codes = await readEmission(diag)
+            guard obd.elm === elm else { return }
             modules = found
-            emission = await readEmission(diag) ?? []
-            lastScan = .full
-            readAt = Date()
+            emission = codes ?? []
+            emissionMissed = codes == nil
+            finished(.full, elm)
         } catch {
             self.error = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription
         }
@@ -254,17 +300,19 @@ struct TroubleCodesView: View {
             progress = nil
         }
         do {
-            modules = try await Diagnostics(elm: elm).scanCodes(Diagnostics.twelveVoltModules) { i, n in await MainActor.run { progress = (i, n) } }
+            let found = try await Diagnostics(elm: elm).scanCodes(Diagnostics.twelveVoltModules) { i, n in await MainActor.run { progress = (i, n) } }
+            guard obd.elm === elm else { return }
+            modules = found
             emission = []
-            lastScan = .twelveVolt
-            readAt = Date()
+            emissionMissed = false
+            finished(.twelveVolt, elm)
         } catch {
             self.error = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription
         }
     }
 
     private func clear(_ ecus: [ECU], emission clearEmission: Bool = false) async {
-        guard let elm = obd.elm else { return }
+        guard let elm = obd.elm, elm === session else { return reset() }
         if let kmh = await obd.speedNow(), kmh > 0 {
             error = "Stop the car before clearing codes."
             return

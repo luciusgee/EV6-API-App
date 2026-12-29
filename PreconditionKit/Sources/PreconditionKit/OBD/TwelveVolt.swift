@@ -82,6 +82,8 @@ public enum TwelveVoltLimits {
     public static let deepDropVolts = 10.5
     /// Low resting readings, from separate visits, that make a battery suspect.
     public static let repeatedLows = 2
+    /// No battery rests above this for long: something is charging it, so the car isn't off.
+    public static let aboveResting = 13.2
     public static let separateVisits = 6 * 3600.0
     /// How far back history counts, s.
     public static let historyWindow = 60 * 86400.0
@@ -99,13 +101,16 @@ public struct TwelveVoltSample: Equatable, Sendable {
     public var at: Date
     public var power: CarPower
     public var iccu: ICCU.Reading?
+    /// When the ICCU gave that reading; it can be a few seconds older than the sample.
+    public var iccuAt: Date?
     /// The BMS's own reading.
     public var bmsVolts: Double?
     /// Measured by the adapter at the OBD port.
     public var portVolts: Double?
 
-    public init(at: Date, power: CarPower, iccu: ICCU.Reading? = nil, bmsVolts: Double? = nil, portVolts: Double? = nil) {
+    public init(at: Date, power: CarPower, iccu: ICCU.Reading? = nil, iccuAt: Date? = nil, bmsVolts: Double? = nil, portVolts: Double? = nil) {
         self.at = at
+        self.iccuAt = iccu == nil ? nil : iccuAt ?? at
         self.power = power
         self.iccu = iccu
         self.bmsVolts = bmsVolts
@@ -116,7 +121,7 @@ public struct TwelveVoltSample: Equatable, Sendable {
     public var volts: Double? { iccu?.batteryVolts ?? bmsVolts ?? portVolts }
 
     /// From live readings by sensor id. `power` is left to the caller for a silent car.
-    public init(at: Date, values: [String: Double], portVolts: Double?, power: CarPower? = nil) {
+    public init(at: Date, values: [String: Double], iccuAt: Date? = nil, portVolts: Double?, power: CarPower? = nil) {
         var r = ICCU.Reading()
         r.ldcTempC = values["ldcTemp"]
         r.ldcVolts = values["ldcVolts"]
@@ -126,7 +131,7 @@ public struct TwelveVoltSample: Equatable, Sendable {
         r.batterySocPercent = values["aux12Soc"]
         r.batteryVolts = values["aux12Volts"]
         r.batteryTempC = values["aux12Temp"]
-        self.init(at: at, power: power ?? CarPower(values: values), iccu: r.isEmpty ? nil : r, bmsVolts: values["bms12Volts"], portVolts: portVolts)
+        self.init(at: at, power: power ?? CarPower(values: values), iccu: r.isEmpty ? nil : r, iccuAt: iccuAt, bmsVolts: values["bms12Volts"], portVolts: portVolts)
     }
 
     /// The live sensors a sample needs.
@@ -227,7 +232,7 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
 
     /// `offFor` is how long the car is known to have been off, nil when it isn't known. `history` is this
     /// car's earlier snapshots, oldest first.
-    public init(samples: [TwelveVoltSample], now: Date, offFor: Double? = nil, codes: [TroubleCode]? = nil, history: [TwelveVoltSnapshot] = [], startLowestVolts: Double? = nil, iccuUnsupported: Bool = false) {
+    public init(samples: [TwelveVoltSample], now: Date, offFor: Double? = nil, codes: [TroubleCode]? = nil, silentModules: [String] = [], history: [TwelveVoltSnapshot] = [], startLowestVolts: Double? = nil, iccuUnsupported: Bool = false) {
         typealias L = TwelveVoltLimits
         verdict = .cantTell
         title = "Can't tell yet"
@@ -247,7 +252,7 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
             summary = "The last reading is too old to judge by."
             notChecked.append("No fresh readings from the car or the adapter.")
         } else if let state, state.highVoltageOn {
-            judgeCharging(trend, state: state, iccuUnsupported: iccuUnsupported)
+            judgeCharging(trend, state: state, now: now, iccuUnsupported: iccuUnsupported)
         } else if let state, state.isOff {
             judgeResting(trend, offFor: offFor)
         } else {
@@ -263,7 +268,7 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
         }
 
         judgeHistory(history, now: now, startLowestVolts: startLowestVolts)
-        judgeCodes(codes)
+        judgeCodes(codes, silent: silentModules)
         if verdict == .suspect || verdict == .low || verdict == .flat {
             nextSteps.append("Have the 12 V battery load tested by a dealer, garage or battery shop.")
         }
@@ -293,14 +298,30 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
 
     // MARK: READY or plugged in
 
-    private mutating func judgeCharging(_ trend: [TwelveVoltSample], state: CarPower, iccuUnsupported: Bool) {
+    /// The ICCU's own readings in time order, each once however many samples repeat it, back to the last gap.
+    static func iccuTrend(_ trend: [TwelveVoltSample]) -> [TwelveVoltSample] {
+        var out: [TwelveVoltSample] = []
+        for var s in trend {
+            guard let r = s.iccu, r.ldcVolts != nil, r.ldcAmps != nil, r.batteryAmps != nil, let at = s.iccuAt else { continue }
+            if let last = out.last {
+                if at <= last.at { continue }
+                if at.timeIntervalSince(last.at) > TwelveVoltLimits.maximumGap { out = [] }
+            }
+            s.at = at
+            out.append(s)
+        }
+        return out
+    }
+
+    private mutating func judgeCharging(_ trend: [TwelveVoltSample], state: CarPower, now: Date, iccuUnsupported: Bool) {
         typealias L = TwelveVoltLimits
-        let samples = trend.filter { $0.iccu?.ldcVolts != nil && $0.iccu?.ldcAmps != nil && $0.iccu?.batteryAmps != nil }
-        guard let last = samples.last else {
+        let samples = Self.iccuTrend(trend)
+        // The BMS can go on answering after the ICCU falls silent: old readings say nothing about now.
+        guard let last = samples.last, now.timeIntervalSince(last.at) <= L.staleAfter else {
             summary = "The car is \(state == .ready ? "READY" : "charging"), but the ICCU's 12 V readings aren't available."
             notChecked.append(iccuUnsupported
                 ? "ICCU 12 V data: not available on this car."
-                : "ICCU 12 V data: the module hasn't answered. It may be asleep.")
+                : "ICCU 12 V data: the module isn't answering. It may be asleep.")
             if let volts = Self.median(trend.compactMap(\.volts)) { reasons.append(String(format: "12 V system at %.1f V.", volts)) }
             return
         }
@@ -403,6 +424,12 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
             notChecked.append("A trend: a few more seconds of readings are needed.")
             return
         }
+        guard volts <= L.aboveResting else {
+            summary = "The voltage is too high for a car that's off: something is charging the 12 V battery."
+            reasons.append(String(format: "%.1f V, with no answer from the car.", volts))
+            notChecked.append("Whether the car is on: its modules aren't answering. Tap Retry with the car READY.")
+            return
+        }
         let fromPort = samples.last?.iccu?.batteryVolts == nil && samples.last?.bmsVolts == nil
         reasons.append(String(format: "%.1f V with the car off%@.", volts, fromPort ? ", measured at the OBD port" : ""))
         if fromPort { notChecked.append("Accuracy: cheap adapters can read a few tenths of a volt out.") }
@@ -458,19 +485,20 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
             notChecked.append("Whether the car charges the battery normally: until that's seen, the charger could be the cause.")
             return
         }
-        // A charger that isn't working now, or a flat battery now, matters more.
-        guard verdict != .notCharging, verdict != .flat else { return }
+        // What's happening now matters more, or isn't clear: say that instead.
+        guard ![.notCharging, .flat, .cantTell].contains(verdict) else { return }
         if verdict == .chargingNormally { reasons.append("The car is charging it normally now.") }
         verdict = .suspect
         title = "Suspect battery"
         summary = "The car charges its 12 V battery normally, but the battery doesn't seem to hold it."
     }
 
-    private mutating func judgeCodes(_ codes: [TroubleCode]?) {
+    private mutating func judgeCodes(_ codes: [TroubleCode]?, silent: [String]) {
         guard let codes else {
             notChecked.append("Trouble codes: not read yet.")
             return
         }
+        if !silent.isEmpty { notChecked.append("Trouble codes in \(silent.joined(separator: ", ")): no answer.") }
         for code in codes where code.concernsTwelveVolt {
             reasons.append("Trouble code \(code.displayCode): \(code.meaning ?? "meaning unknown") (\(code.stateText)).")
         }
@@ -499,6 +527,8 @@ public struct StartUpTest: Equatable, Sendable {
         /// READY: watching for a minute.
         case settling(since: Date)
         case finished
+        /// Nothing happened for a long while.
+        case noStart
     }
 
     public private(set) var phase: Phase = .resting
@@ -518,12 +548,20 @@ public struct StartUpTest: Equatable, Sendable {
     public static let settleSeconds = 60.0
     /// Give up on READY after this long.
     public static let giveUpAfter = 120.0
+    /// Or on Start being pressed.
+    public static let waitFor = 300.0
+
+    public var isOver: Bool {
+        switch phase {
+        case .finished, .noStart, .tooWeak: return true
+        default: return false
+        }
+    }
 
     public init() {}
 
     public mutating func add(at: Date, volts: Double) {
-        if case .tooWeak = phase { return }
-        guard phase != .finished else { return }
+        guard !isOver else { return }
         let start = began ?? at
         began = start
         let t = at.timeIntervalSince(start)
@@ -539,18 +577,24 @@ public struct StartUpTest: Equatable, Sendable {
                 dropAt = at
                 lowestVolts = volts
                 phase = .starting
+            } else if t > Self.waitFor {
+                phase = .noStart
             }
         case .starting:
             lowestVolts = min(lowestVolts ?? volts, volts)
             if let dropAt, at.timeIntervalSince(dropAt) > Self.giveUpAfter { phase = .finished }
         case .settling(let since):
-            // The dip can come just after READY shows.
-            lowestVolts = min(lowestVolts ?? volts, volts)
+            // The dip can come just after READY shows. None seen stays none: the charging voltage isn't one.
+            if let low = lowestVolts {
+                lowestVolts = min(low, volts)
+            } else if let restingVolts, volts <= restingVolts - Self.dropVolts {
+                lowestVolts = volts
+            }
             if at.timeIntervalSince(since) >= Self.settleSeconds {
                 settledVolts = TwelveVoltAnalysis.median(points.suffix(5).map(\.volts))
                 phase = .finished
             }
-        case .tooWeak, .finished:
+        case .tooWeak, .finished, .noStart:
             break
         }
     }

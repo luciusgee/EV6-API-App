@@ -58,7 +58,9 @@ final class TroubleCodeTests: XCTestCase {
 
     func testQuickScanTouchesThreeModules() async throws {
         let (d, adapter) = try await diagnostics(.notCharging)
-        let codes = try await d.twelveVoltCodes()
+        let found = try await d.scanCodes(Diagnostics.twelveVoltModules)
+        let codes = found.flatMap(\.codes)
+        XCTAssertEqual(found.count, 3)
         XCTAssertEqual(codes.map(\.displayCode), ["P1A90-96"])
         XCTAssertTrue(codes[0].isICCURecallCode)
         XCTAssertEqual(adapter.commands.filter { $0.hasPrefix("ATSH") }, ["ATSH7E5", "ATSH7E4", "ATSH7E2"])
@@ -70,23 +72,36 @@ final class TroubleCodeTests: XCTestCase {
             _ = try await d.scanCodes()
             XCTFail("expected an error")
         } catch { XCTAssertEqual(error as? OBDError, .noData) }
+    }
+
+    func testABusErrorIsSilenceNotAnAnswer() async throws {
+        struct Dead: OBDTransport {
+            func exchange(_ command: String) async throws -> String { command.hasPrefix("AT") ? "OK\r>" : "CAN ERROR\r>" }
+        }
         do {
-            _ = try await d.twelveVoltCodes()
+            _ = try await Diagnostics(elm: ELM327(transport: Dead()), pause: { _ in }).scanCodes()
             XCTFail("expected an error")
         } catch { XCTAssertEqual(error as? OBDError, .noData) }
+    }
+
+    func testASilentModuleIsMissingFromAScanNotClean() async throws {
+        let (d, _) = try await diagnostics(.notCharging) { $0.modules.remove(0x7E5) }
+        let found = try await d.scanCodes(Diagnostics.twelveVoltModules)
+        XCTAssertEqual(found.map(\.ecu.header), [0x7E4, 0x7E2])
     }
 
     func testReport() {
         let text = TroubleCode.report([
             TroubleCode(code: "P0D94", failureType: 0x92, ecuHeader: 0x7E6),
             TroubleCode(code: "P0C17", ecuHeader: 0x7E0, source: .permanent),
-        ], unreadable: [ECU.named(0x7D2)], car: "Kia EV6", vin: "KNAC381AFN5012345", at: t0, timeZone: TimeZone(identifier: "UTC")!)
+        ], asked: "every module", missed: [ECU.named(0x7D2).name], car: "Kia EV6", vin: "KNAC381AFN5012345", at: t0, timeZone: TimeZone(identifier: "UTC")!)
         XCTAssertTrue(text.contains("P0D94-92  Meaning unknown: ask a dealer to look it up\n    Stored, not active now"))
         XCTAssertTrue(text.contains("Permanent codes (OBD-II)\n  P0C17"))
         XCTAssertTrue(text.contains("KNA••••••••••2345"))
         XCTAssertFalse(text.contains("KNAC381AFN5012345"))
         XCTAssertTrue(text.contains("23 September 2026, 15:00"))
-        XCTAssertTrue(text.contains("Airbags"))
+        XCTAssertTrue(text.contains("Couldn't be read: Airbags"))
+        XCTAssertTrue(text.contains("Asked: every module"))
     }
 
     func testOldSavedCodesStillDecode() throws {

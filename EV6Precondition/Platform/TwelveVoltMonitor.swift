@@ -33,13 +33,18 @@ final class TwelveVoltMonitor {
     }
 
     private(set) var samples: [TwelveVoltSample] = []
+    /// The newest sample while it's fresh enough to call "now".
+    private(set) var latest: TwelveVoltSample?
     private(set) var analysis: TwelveVoltAnalysis?
     /// Nil until read.
     private(set) var codes: [TroubleCode]?
+    /// Modules that didn't give theirs.
+    private(set) var silentModules: [String] = []
     private(set) var readingCodes = false
     private(set) var codesError: String?
-    /// The adapter answered ATRV with "?".
+    /// The adapter keeps answering ATRV with "?".
     private(set) var portUnsupported = false
+    @ObservationIgnored private var portRefusals = 0
     private(set) var startTest: StartUpTest?
     var rest: Rest = .notSure { didSet { judge() } }
 
@@ -53,8 +58,11 @@ final class TwelveVoltMonitor {
     @ObservationIgnored private var testLoop: Task<Void, Never>?
     /// The connection the samples belong to.
     @ObservationIgnored private var session: ELM327?
-    /// This connection's snapshots: one with the car off, one with it on.
-    @ObservationIgnored private var snapshotIDs: [Bool: UUID] = [:]
+    @ObservationIgnored private var sessionIsDemo = false
+    /// This connection's snapshots, by what the car was doing and the verdict: a new verdict is a new
+    /// entry, so evidence isn't overwritten.
+    @ObservationIgnored private var snapshotIDs: [String: UUID] = [:]
+    @ObservationIgnored private var offSnapshot: UUID?
     @ObservationIgnored private var savedAt: Date?
     @ObservationIgnored private var probedAt: Date?
 
@@ -65,14 +73,13 @@ final class TwelveVoltMonitor {
         self.obd = obd
     }
 
-    var latest: TwelveVoltSample? { samples.last }
     var iccuUnsupported: Bool { obd.iccu == .unsupported }
 
     /// The car the readings belong to. A silent car can't say who it is: it's taken to be the last one.
     var car: String { Preferences.shared.vin ?? Preferences.shared.modelId }
 
     var history: [TwelveVoltSnapshot] {
-        obd.demo != nil ? demoHistory : store.history(car: car)
+        sessionIsDemo ? demoHistory : store.history(car: car)
     }
 
     // MARK: Watching
@@ -100,22 +107,28 @@ final class TwelveVoltMonitor {
 
     private func newSession(_ elm: ELM327?) {
         session = elm
+        sessionIsDemo = obd.demo != nil
         samples = []
+        latest = nil
         analysis = nil
         codes = nil
+        silentModules = []
         codesError = nil
         portUnsupported = false
+        portRefusals = 0
         snapshotIDs = [:]
+        offSnapshot = nil
         savedAt = nil
         probedAt = nil
         cancelStartTest()
-        demoHistory = obd.demo != nil ? obd.demoScenario.history(now: Date(), car: car) : []
-        rest = obd.demo != nil && obd.demoScenario.offFor != nil ? .hours : .notSure
+        demoHistory = sessionIsDemo ? obd.demoScenario.history(now: Date(), car: car) : []
+        rest = sessionIsDemo && obd.demoScenario.offFor != nil ? .hours : .notSure
     }
 
     /// One reading. Leaves the adapter alone while a run is being timed or the start-up test has it.
     private func tick() async {
         if session !== obd.elm { newSession(obd.elm) }
+        defer { expire() }
         guard let elm = obd.elm, obd.run == nil, startTest == nil || testLoop == nil else { return }
         let state = obd.carState
         guard state != .connecting, state != .disconnected else { return }
@@ -125,56 +138,75 @@ final class TwelveVoltMonitor {
         }
         var port: Double?
         if !portUnsupported {
-            do {
-                port = try await elm.readVoltage()
-                // Only "?" from an adapter that has never managed it counts as unsupported.
-                if port == nil, !samples.contains(where: { $0.portVolts != nil }) { portUnsupported = true }
-            } catch {
-                port = nil
-            }
+            let answer = try? await elm.readVoltage()
+            port = answer?.value
+            guard session === elm else { return }
+            // One "?" can be a garbled command: give up only when it's all the adapter ever says.
+            if answer == .unsupported { portRefusals += 1 } else if port != nil { portRefusals = 0 }
+            portUnsupported = portRefusals >= 3
         }
         guard !Task.isCancelled, session === elm, obd.elm === elm else { return }
         let values = obd.carState == .connected ? obd.fresh(TwelveVoltSample.sensorIDs) : [:]
         var power: CarPower?
         if values.isEmpty {
             // Answering, but nothing about 12 V: not enough to call it asleep.
-            if case .noAnswer = obd.carState { power = .asleep } else { power = .unknown }
+            if case .noAnswer = obd.carState, obd.carSilent { power = .asleep } else { power = .unknown }
         }
         guard !values.isEmpty || port != nil else { return judge() }
-        add(TwelveVoltSample(at: Date(), values: values, portVolts: port, power: power))
+        add(TwelveVoltSample(at: Date(), values: values, iccuAt: obd.readAt("ldcAmps"), portVolts: port, power: power))
     }
 
     private func add(_ sample: TwelveVoltSample) {
         samples.append(sample)
+        latest = sample
+        // Seen in use: whatever was said about how long it had been off no longer holds.
+        if rest != .notSure, [.on, .ready, .charging].contains(sample.power) { rest = .notSure }
         if samples.count > Self.sampleLimit { samples.removeFirst(samples.count - Self.sampleLimit) }
         judge()
         save(sample)
     }
 
+    private func expire() {
+        if let last = latest, Date().timeIntervalSince(last.at) > TwelveVoltLimits.staleAfter { latest = nil }
+    }
+
     private func judge() {
         guard session != nil else { return }
         analysis = TwelveVoltAnalysis(
-            samples: samples, now: Date(), offFor: rest.seconds, codes: codes,
+            samples: samples, now: Date(), offFor: rest.seconds, codes: codes, silentModules: silentModules,
             history: history.filter { !snapshotIDs.values.contains($0.id) },
             startLowestVolts: startTest?.lowestVolts, iccuUnsupported: iccuUnsupported
         )
     }
 
-    /// Keeps this visit's snapshot up to date, every quarter of a minute once there's a trend. Never the
-    /// demo car's.
+    /// Keeps this visit's snapshots, every quarter of a minute once there's a trend. A visit that couldn't
+    /// be judged is replaced once it can be. Never the demo car's.
     private func save(_ sample: TwelveVoltSample, force: Bool = false) {
-        guard obd.demo == nil, let analysis, sample.power != .unknown, samples.count >= 5 || force else { return }
+        guard !sessionIsDemo, session === obd.elm, let analysis, sample.power != .unknown, samples.count >= 5 else { return }
         guard force || Date().timeIntervalSince(savedAt ?? .distantPast) >= 15 else { return }
+        let judged = analysis.verdict != .cantTell
+        let unjudgedKey = sample.power.rawValue
+        let key = judged ? "\(unjudgedKey)-\(analysis.verdict.rawValue)" : unjudgedKey
+        if !judged, snapshotIDs.keys.contains(where: { $0.hasPrefix(unjudgedKey + "-") }) { return }
         savedAt = Date()
-        let off = sample.power.isOff
-        let id = snapshotIDs[off] ?? UUID()
-        snapshotIDs[off] = id
-        let rested: Bool? = off ? (rest == .notSure ? nil : rest == .hours && sample.power == .asleep) : nil
+        let id = snapshotIDs[key] ?? (judged ? snapshotIDs.removeValue(forKey: unjudgedKey) : nil) ?? UUID()
+        snapshotIDs[key] = id
+        if sample.power.isOff { offSnapshot = id }
+        let before = store.snapshots.first { $0.id == id }
+        let rested: Bool? = sample.power.isOff ? (rest == .notSure ? nil : rest == .hours && sample.power == .asleep) : nil
         var snapshot = TwelveVoltSnapshot(
-            date: store.snapshots.first { $0.id == id }?.date ?? sample.at, car: car, sample: sample, rested: rested,
-            verdict: analysis.verdict, startLowestVolts: startTest?.lowestVolts, odometerKm: obd.latest["odometer"]
+            date: before?.date ?? sample.at, car: car, sample: sample, rested: rested, verdict: analysis.verdict,
+            startLowestVolts: before?.startLowestVolts, odometerKm: obd.latest["odometer"] ?? before?.odometerKm
         )
         snapshot.id = id
+        store.upsert(snapshot)
+    }
+
+    /// Adds a start-up test's lowest voltage to the visit it was measured on, leaving its verdict alone.
+    private func saveStartLowest() {
+        guard !sessionIsDemo, let lowest = startTest?.lowestVolts, let id = offSnapshot,
+              var snapshot = store.snapshots.first(where: { $0.id == id }) else { return }
+        snapshot.startLowestVolts = lowest
         store.upsert(snapshot)
     }
 
@@ -187,9 +219,10 @@ final class TwelveVoltMonitor {
         codesError = nil
         defer { readingCodes = false }
         do {
-            let found = try await Diagnostics(elm: elm).twelveVoltCodes()
+            let found = try await Diagnostics(elm: elm).scanCodes(Diagnostics.twelveVoltModules)
             guard session === elm else { return }
-            codes = found
+            codes = found.flatMap(\.codes)
+            silentModules = Diagnostics.twelveVoltModules.filter { ecu in !found.contains { $0.ecu == ecu && !$0.unreadable } }.map(\.name)
         } catch {
             guard session === elm else { return }
             codesError = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription
@@ -207,16 +240,19 @@ final class TwelveVoltMonitor {
     /// Samples the port voltage as fast as the adapter allows. The car's modules aren't asked anything
     /// until the voltage moves, so the test doesn't wake it.
     func beginStartTest() {
-        guard let elm = obd.elm, testLoop == nil else { return }
+        guard let elm = obd.elm, session === elm, testLoop == nil else { return }
+        if let sample = latest, sample.power.isOff { save(sample, force: true) }
         startTest = StartUpTest()
         obd.pauseLive()
         ScreenAwake.hold("start-test")
         testLoop = Task { [weak self] in
             var askedAt = Date.distantPast
+            // The adapter's own setup (a failed search undoes it), done now so it can't hold up the readings
+            // when Start is pressed. Nothing is sent to the car.
+            try? await elm.initialiseIfNeeded()
             while !Task.isCancelled {
-                guard let self, self.obd.elm === elm, let test = self.startTest, test.phase != .finished else { break }
-                if case .tooWeak = test.phase { break }
-                if let volts = try? await elm.readVoltage() {
+                guard let self, self.obd.elm === elm, let test = self.startTest, !test.isOver else { break }
+                if let volts = (try? await elm.readVoltage())?.value {
                     guard !Task.isCancelled else { break }
                     self.startTest?.add(at: Date(), volts: volts)
                 } else {
@@ -231,6 +267,8 @@ final class TwelveVoltMonitor {
                 }
             }
             guard let self, !Task.isCancelled else { return }
+            // The adapter went, or another car took over: these readings belong to neither.
+            guard self.session === elm, self.obd.elm === elm else { return self.cancelStartTest() }
             self.endStartTest()
         }
     }
@@ -252,13 +290,23 @@ final class TwelveVoltMonitor {
         ScreenAwake.release("start-test")
         obd.resumeLive()
         judge()
-        // Kept with the visit it was measured on.
-        if startTest?.lowestVolts != nil, let sample = samples.last(where: { $0.power.isOff }) { save(sample, force: true) }
+        saveStartLowest()
         // The car was off when the adapter connected: meet it now.
         if obd.carState != .connected { Task { await obd.retryCar() } }
     }
 
-    func cancelStartTest() {
+    /// Stops it from the screen, or closes its results. If the car had started, meets it.
+    func closeStartTest() {
+        let started: Bool
+        switch startTest?.phase {
+        case .starting?, .settling?: started = testLoop != nil
+        default: started = false
+        }
+        cancelStartTest()
+        if started, obd.carState != .connected { Task { await obd.retryCar() } }
+    }
+
+    private func cancelStartTest() {
         let running = testLoop != nil
         testLoop?.cancel()
         testLoop = nil

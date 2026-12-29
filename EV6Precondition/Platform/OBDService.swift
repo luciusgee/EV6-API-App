@@ -157,6 +157,18 @@ final class OBDService {
 
     // MARK: Connection
 
+    /// The car itself said nothing, as when it's asleep, rather than the adapter or the link failing. Only
+    /// means something while `carState` is `.noAnswer`.
+    private(set) var carSilent = false
+
+    private func noAnswer(_ error: Error) {
+        switch error as? OBDError {
+        case .noData?, .unsupportedProtocol?: carSilent = true
+        default: carSilent = false
+        }
+        carState = .noAnswer((error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription)
+    }
+
     /// Starts the ELM327 session once the adapter is up, and checks the car answers.
     func adapterReady() async {
         guard link.isReady else { return }
@@ -182,7 +194,7 @@ final class OBDService {
             await identify(elm)
         } catch {
             guard self.elm === elm else { return }
-            carState = .noAnswer((error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription)
+            noAnswer(error)
         }
     }
 
@@ -260,12 +272,13 @@ final class OBDService {
                 } catch {
                     guard self.elm === elm else { return }
                     if self.demo == nil && !link.isReady { return linkLost() }
-                    carState = .noAnswer((error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription)
+                    noAnswer(error)
                     return
                 }
             }
         }
         guard answersEGMP || !supportedPIDs.isEmpty else {
+            carSilent = true
             carState = .noAnswer("No answer: switch the car on")
             return
         }
@@ -355,7 +368,7 @@ final class OBDService {
             try await elm.initialiseIfNeeded()
         } catch {
             guard self.elm === elm else { return }
-            carState = .noAnswer((error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription)
+            noAnswer(error)
             return
         }
         guard self.elm === elm else { return }
@@ -370,6 +383,9 @@ final class OBDService {
     }
 
     func sensor(_ id: String) -> Sensor? { catalogue.first { $0.id == id } }
+
+    /// When a sensor was last read.
+    func readAt(_ id: String) -> Date? { history[id]?.last?.0 }
 
     /// The latest values read within `seconds`. One module can fall silent while the others answer, which
     /// leaves its last values in `latest`.
@@ -524,7 +540,7 @@ final class OBDService {
                 } catch {
                     guard !Task.isCancelled, self.loopToken == token else { return }
                     if self.demo == nil && !self.link.isReady { return self.linkLost() }
-                    self.carState = .noAnswer((error as? OBDError)?.description.capitalizingFirst ?? "Connection lost")
+                    self.noAnswer(error)
                     self.stopLive() // also ends a run under way
                     return
                 }
@@ -572,6 +588,7 @@ final class OBDService {
     private func carWentQuiet() {
         guard !quiet, carState == .connected else { return }
         quiet = true
+        carSilent = true
         carState = .noAnswer("No answer: switch the car on")
         latest = [:]
         // No speed is coming: a run under way can't finish, so stop its clock.

@@ -16,6 +16,7 @@ struct HomeView: View {
     @Environment(Preferences.self) private var prefs
     @Environment(BatteryReportStore.self) private var battery
     @State private var showingAdapters = false
+    @State private var wontStart = false
 
     private var electric: Bool { prefs.platform == .egmp }
 
@@ -25,7 +26,7 @@ struct HomeView: View {
                 VStack(spacing: 16) {
                     CarHeader()
                     if obd.carState != .connected {
-                        ConnectPrompt(showingAdapters: $showingAdapters)
+                        ConnectPrompt(showingAdapters: $showingAdapters, wontStart: $wontStart)
                     }
                     if let charge = obd.charge {
                         NavigationLink {
@@ -51,6 +52,8 @@ struct HomeView: View {
                 }
             }
             .sheet(isPresented: $showingAdapters) { AdapterPicker(link: obd.link) }
+            // Here rather than on the prompt, which goes away as soon as the car answers.
+            .fullScreenCover(isPresented: $wontStart) { WontStartView() }
         }
     }
 }
@@ -159,7 +162,7 @@ private struct LiveChargeCard: View {
 private struct ConnectPrompt: View {
     @Environment(OBDService.self) private var obd
     @Binding var showingAdapters: Bool
-    @State private var wontStart = false
+    @Binding var wontStart: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -193,7 +196,6 @@ private struct ConnectPrompt: View {
             }
             .tint(.orange)
         }
-        .fullScreenCover(isPresented: $wontStart) { WontStartView() }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))

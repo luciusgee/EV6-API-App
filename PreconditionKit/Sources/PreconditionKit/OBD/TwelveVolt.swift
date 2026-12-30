@@ -344,6 +344,18 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+extension TwelveVoltSnapshot {
+    /// The owner has taken back that the car was rested: this reading no longer counts for anything.
+    public var withoutRest: TwelveVoltSnapshot {
+        guard restedVolts != nil else { return self }
+        var s = self
+        s.restedVolts = nil
+        s.rested = false
+        s.verdict = .notRested
+        return s
+    }
+}
+
 /// Which history entry a reading belongs to. Each stretch in one state is its own entry, and so is each
 /// verdict within it, so what was true while driving is never overwritten by what came after.
 public struct VisitLog: Sendable {

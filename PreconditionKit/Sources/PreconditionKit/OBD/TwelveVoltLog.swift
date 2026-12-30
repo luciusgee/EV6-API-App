@@ -184,6 +184,8 @@ public struct CodeScan: CarRecord, Equatable {
     public var codes: [TroubleCode]
     /// Typed in by the owner: says a code was there, and nothing about any other.
     public var addedByHand: Bool
+    /// Read straight after the owner cleared the codes with this app.
+    public var cleared: Bool?
 
     public init(car: String, date: Date, answered: [UInt16], emissionRead: Bool = false, codes: [TroubleCode], addedByHand: Bool = false) {
         self.car = car
@@ -216,6 +218,8 @@ public struct CodeHistory: Equatable, Sendable, Identifiable {
     public var goneBy: Date?
     /// A battery was fitted between the last sighting and its going: disconnecting one can erase codes.
     public var batteryChanged: Bool
+    /// The owner cleared it with this app.
+    public var cleared = false
     /// The last time its module was asked and answered.
     public var checked: Date
 
@@ -224,7 +228,19 @@ public struct CodeHistory: Equatable, Sendable, Identifiable {
 
     /// Every code ever seen, the ones still there first, then the newest.
     public static func from(_ scans: [CodeScan], batteries: [FittedBattery] = []) -> [CodeHistory] {
-        let ordered = scans.sorted { $0.date < $1.date }
+        // "P0D94" typed without its suffix is the P0D94-92 the same module gave.
+        let read = scans.filter { !$0.addedByHand }.flatMap(\.codes)
+        let ordered = scans.sorted { $0.date < $1.date }.map { scan -> CodeScan in
+            guard scan.addedByHand else { return scan }
+            var scan = scan
+            scan.codes = scan.codes.map { c in
+                guard c.failureType == 0, let full = read.first(where: { $0.code == c.code && $0.ecuHeader == c.ecuHeader && $0.source == c.source }) else { return c }
+                var c = c
+                c.failureType = full.failureType
+                return c
+            }
+            return scan
+        }
         var out: [String: CodeHistory] = [:]
         for scan in ordered {
             for code in scan.codes {
@@ -233,6 +249,7 @@ public struct CodeHistory: Equatable, Sendable, Identifiable {
                 h.lastSeen = scan.date
                 h.goneBy = nil
                 h.batteryChanged = false
+                h.cleared = false
                 h.checked = scan.date
                 out[code.id] = h
             }
@@ -240,7 +257,8 @@ public struct CodeHistory: Equatable, Sendable, Identifiable {
                 h.checked = scan.date
                 if h.goneBy == nil {
                     h.goneBy = scan.date
-                    h.batteryChanged = batteries.contains { $0.date >= h.lastSeen && $0.date <= scan.date }
+                    h.cleared = scan.cleared == true
+                    h.batteryChanged = !h.cleared && batteries.contains { $0.date >= h.lastSeen && $0.date <= scan.date }
                 }
                 out[id] = h
             }
@@ -259,6 +277,11 @@ public struct CodeHistory: Equatable, Sendable, Identifiable {
         guard parts.count == 2 else { return (String(code), 0) }
         guard parts[1].count == 2, let type = UInt8(parts[1], radix: 16) else { return nil }
         return (String(code), type)
+    }
+
+    /// Why it's gone, when that's known.
+    public var goneWhy: String {
+        cleared ? ", when you cleared the codes" : batteryChanged ? ", after the 12 V battery was replaced" : ""
     }
 
     public static let saveFirst = "Read and save the codes before you disconnect the 12 V battery: disconnecting it can erase them."
@@ -326,7 +349,7 @@ public struct TwelveVoltLog: Codable, Equatable, Sendable {
         func same(_ a: CodeScan) -> Bool {
             a.answered == scan.answered && a.emissionRead == scan.emissionRead && a.codes == scan.codes
         }
-        if !scan.addedByHand, mine.count >= 2, let last = mine.last, same(last), same(mine[mine.count - 2]) {
+        if !scan.addedByHand, scan.cleared != true, mine.count >= 2, let last = mine.last, last.cleared != true, same(last), same(mine[mine.count - 2]) {
             scans.removeAll { $0.id == last.id }
         }
         scans.append(scan)
@@ -361,6 +384,27 @@ public struct TwelveVoltLog: Codable, Equatable, Sendable {
         out.scans = moved(scans)
         return out
     }
+
+    /// These records given to another car: the one it turned out to be.
+    public func refiling(_ ids: Set<UUID>, to car: String) -> TwelveVoltLog {
+        func moved<T: CarRecord>(_ list: [T]) -> [T] {
+            list.map { r in
+                guard ids.contains(r.id) else { return r }
+                var r = r
+                r.car = car
+                return r
+            }
+        }
+        var out = self
+        out.batteries = moved(batteries)
+        out.loadTests = moved(loadTests)
+        out.incidents = moved(incidents)
+        out.scans = moved(scans)
+        return out
+    }
+
+    /// Every record's id.
+    public var ids: Set<UUID> { Set(batteries.map(\.id) + loadTests.map(\.id) + incidents.map(\.id) + scans.map(\.id)) }
 
     // MARK: Batteries (on one car's records)
 
@@ -550,7 +594,7 @@ public struct TimelineEntry: Equatable, Sendable, Identifiable {
             let byHand = typed.contains("\(h.code.id)\(h.firstSeen.timeIntervalSince1970)")
             out.append(TimelineEntry(id: "c\(h.id)", date: h.firstSeen, source: byHand ? .owner : .car, title: "Code \(h.code.displayCode)", detail: "\(module): \(meaning). \(byHand ? "Added by hand" : h.code.activityText)"))
             if let gone = h.goneBy {
-                out.append(TimelineEntry(id: "g\(h.id)", date: gone, source: .car, title: "Code \(h.code.displayCode) no longer present", detail: module + (h.batteryChanged ? ". The 12 V battery was replaced in between, which can erase codes." : ".")))
+                out.append(TimelineEntry(id: "g\(h.id)", date: gone, source: .car, title: "Code \(h.code.displayCode) no longer present", detail: module + (h.cleared ? ". The owner cleared the codes with this app." : h.batteryChanged ? ". The 12 V battery was replaced in between, which can erase codes." : ".")))
             }
         }
         for i in log.incidents {

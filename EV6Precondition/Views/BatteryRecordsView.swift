@@ -180,6 +180,9 @@ private struct LoadTestForm: View {
     @State private var added: [String] = []
     @State private var photoError = false
     @State private var confirmDelete = false
+    @State private var loadingPhoto = false
+    /// Chosen by the owner, never assumed: a pass counts as evidence.
+    @State private var verdict: LoadTest.Verdict?
 
     private var stored: LoadTest? { monitor.log.loadTests.first { $0.id == test.id } }
 
@@ -188,8 +191,9 @@ private struct LoadTestForm: View {
             Form {
                 Section {
                     DatePicker("Tested", selection: $test.date, in: ...Date())
-                    Picker("Result", selection: $test.verdict) {
-                        ForEach(LoadTest.Verdict.allCases) { Text($0.words).tag($0) }
+                    Picker("Result", selection: $verdict) {
+                        Text("Choose").tag(LoadTest.Verdict?.none)
+                        ForEach(LoadTest.Verdict.allCases) { Text($0.words).tag(LoadTest.Verdict?.some($0)) }
                     }
                     Toggle("Tested off the car", isOn: $test.offCar)
                     if let whose = monitor.log.batteryLabel(at: test.date) {
@@ -231,11 +235,24 @@ private struct LoadTestForm: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) { Button("Save") { save() } }
+                ToolbarItem(placement: .confirmationAction) { 
+                    Button("Save") {
+                        // A figure still being typed only counts once its field lets go.
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(100))
+                            save()
+                        }
+                    }
+                    .disabled(verdict == nil || loadingPhoto)
+                }
             }
+            .onAppear { if verdict == nil { verdict = stored?.verdict } }
             .onChange(of: picked) {
                 guard let item = picked else { return }
+                loadingPhoto = true
                 Task {
+                    defer { loadingPhoto = false }
                     let data = try? await item.loadTransferable(type: Data.self)
                     if let data, let name = TwelveVoltLogStore.save(photo: data) {
                         added.append(name)
@@ -259,6 +276,8 @@ private struct LoadTestForm: View {
     }
 
     private func save() {
+        guard let verdict else { return }
+        test.verdict = verdict
         let old = stored?.photo
         for name in added + [old].compactMap({ $0 }) where name != test.photo { TwelveVoltLogStore.deletePhoto(name) }
         monitor.editLog { $0.loadTests = TwelveVoltLog.upserting(test, in: $0.loadTests) }
@@ -362,7 +381,7 @@ struct CodeHistoryRow: View {
             Text(item.code.meaning ?? TroubleCode.unknownMeaning).font(.subheadline)
             Text(ECU.named(item.code.ecuHeader).name).font(.caption).foregroundStyle(.secondary)
             if let gone = item.goneBy {
-                Text("No longer present: last seen \(stamp(item.lastSeen)), gone by \(stamp(gone))" + (item.batteryChanged ? ", after the 12 V battery was replaced" : ""))
+                Text("No longer present: last seen \(stamp(item.lastSeen)), gone by \(stamp(gone))" + item.goneWhy)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             } else {

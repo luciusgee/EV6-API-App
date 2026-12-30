@@ -456,6 +456,35 @@ final class RealCarTests: XCTestCase {
         XCTAssertEqual(CodeHistory.parse("U0594")?.failureType, 0)
     }
 
+    func testACodeTypedWithoutItsSuffixAndOneCleared() {
+        let full = TroubleCode(code: "P0D94", failureType: 0x92, ecuHeader: ECU.vcms)
+        let typed = CodeScan(car: "x", date: t0, answered: [], codes: [TroubleCode(code: "P0D94", ecuHeader: ECU.vcms)], addedByHand: true)
+        let read = CodeScan(car: "x", date: t0.addingTimeInterval(60), answered: [ECU.vcms], codes: [full])
+        let h = CodeHistory.from([typed, read])
+        XCTAssertEqual(h.map(\.code.displayCode), ["P0D94-92"])
+        XCTAssertTrue(h[0].isPresent)
+        XCTAssertEqual(h[0].firstSeen, t0)
+        var cleared = CodeScan(car: "x", date: t0.addingTimeInterval(120), answered: [ECU.vcms], codes: [])
+        cleared.cleared = true
+        XCTAssertEqual(CodeHistory.from([typed, read, cleared])[0].goneWhy, ", when you cleared the codes")
+    }
+
+    func testARestTakenBackNoLongerCounts() {
+        var s = TwelveVoltSnapshot(date: t0, car: "x", sample: port(12.0, checked: true)[0], rested: true, verdict: .low)
+        s.restedVolts = 12.0
+        XCTAssertTrue(s.isLowAtRest)
+        XCTAssertFalse(s.withoutRest.isLowAtRest)
+        XCTAssertEqual(s.withoutRest.verdict, .notRested)
+    }
+
+    func testRecordsFollowTheCar() {
+        var log = TwelveVoltLog()
+        log.incidents = [StartIncident(car: "generic", date: t0), StartIncident(car: "generic", date: t0)]
+        let moved = log.refiling([log.incidents[1].id], to: Self.ev6)
+        XCTAssertEqual(moved.incidents.map(\.car), ["generic", Self.ev6])
+        XCTAssertEqual(moved.ids, log.ids)
+    }
+
     func testScansArentPiledUp() {
         var log = TwelveVoltLog()
         let modules = Diagnostics.twelveVoltModules.map(\.header)

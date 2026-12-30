@@ -19,14 +19,25 @@ final class TwelveVoltLogStore {
                               merge: { TwelveVoltLog.merging(file: $0, mine: $1) })
     }
 
+    @ObservationIgnored private var loaded = false
+
     func load() async {
-        log = await store.load()
+        let file = await store.load()
+        // Anything added before the file was read goes on top of it, and is saved with it.
+        let early = log
+        log = TwelveVoltLog.merging(file: file, mine: early)
+        loaded = true
+        if !early.isEmpty { save() }
     }
 
     func edit(_ change: (inout TwelveVoltLog) -> Void) {
         let before = log
         change(&log)
-        guard log != before else { return }
+        guard log != before, loaded else { return }
+        save()
+    }
+
+    private func save() {
         let value = log
         Task {
             let saved = await store.save(value)

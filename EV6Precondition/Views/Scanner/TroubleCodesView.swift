@@ -340,24 +340,33 @@ struct TroubleCodesView: View {
         }
         let diag = Diagnostics(elm: elm)
         var failed: [String] = []
+        // What each module says straight after, for the code history.
+        var after: [Diagnostics.ModuleCodes] = []
         for ecu in ecus {
             do {
                 try await diag.clear(ecu)
-                let left = (try? await diag.troubleCodes(ecu)) ?? []
+                let reply = try? await diag.troubleCodes(ecu)
+                if let reply { after.append(Diagnostics.ModuleCodes(ecu: ecu, codes: reply, unreadable: false)) }
+                let left = reply ?? []
                 if let i = modules.firstIndex(where: { $0.ecu == ecu }) { modules[i].codes = left }
             } catch {
                 failed.append(ecu.name)
             }
         }
         var emissionFailed = false
+        var emissionAfter: [TroubleCode]?
         if clearEmission {
             do {
                 try await diag.clearEmissionCodes()
             } catch {
                 emissionFailed = true
             }
-            if let found = try? await diag.emissionCodes() { emission = found }
+            if let found = try? await diag.emissionCodes() {
+                emission = found
+                emissionAfter = found
+            }
         }
+        if !after.isEmpty || emissionAfter != nil, obd.elm === elm { monitor.keep(modules: after, emission: emissionAfter, cleared: true) }
         if !failed.isEmpty {
             error = "Couldn't clear: \(failed.joined(separator: ", ")). Some modules only clear with the car in ready mode."
         } else if emissionFailed {

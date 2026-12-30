@@ -53,13 +53,29 @@ final class TwelveVoltMonitor {
     private(set) var portUnsupported = false
     @ObservationIgnored private var portRefusals = 0
     private(set) var startTest: StartUpTest?
-    var rest: Rest = .notSure { didSet { judge() } }
+    private(set) var rest: Rest = .notSure { didSet { judge() } }
+
+    /// The owner's answer, from the screen.
+    var restChoice: Rest {
+        get { rest }
+        set {
+            if rest == .hours, newValue != .hours { withdrawRest() }
+            rest = newValue
+        }
+    }
+
+    /// Taken back: what this connection saved as a rested reading isn't one.
+    private func withdrawRest() {
+        guard !sessionIsDemo else { return }
+        for s in store.snapshots where visits.all.contains(s.id) && s.restedVolts != nil { store.upsert(s.withoutRest) }
+    }
 
     /// The user says it was charging in the last few hours, for charging the app didn't see. Lapses by itself.
     var markedCharging: Bool {
         get { chargingMark.map { Date().timeIntervalSince($0) < TwelveVoltLimits.restedAfter } ?? false }
         set {
             chargingMark = newValue ? Date() : nil
+            if newValue { withdrawRest() }
             judge()
         }
     }
@@ -70,8 +86,14 @@ final class TwelveVoltMonitor {
     /// When the 12 V battery was last seen charging, by driving, a charger or a top-up.
     private(set) var chargedAt: Date?
     @ObservationIgnored private var chargedSavedAt: Date?
-    /// Whether the readings were trusted as rested is settled by the first few after connecting.
-    @ObservationIgnored private var early: [TwelveVoltSample] = []
+    /// The readings from the moment the adapter connected, before anything was asked of the car: the only
+    /// ones that can count as rested.
+    private var firstReadings: [TwelveVoltSample] {
+        obd.firstPortVolts.map { reading in
+            let corrected = calibration.corrected(reading.volts)
+            return TwelveVoltSample(at: reading.at, power: obd.silentAtFirst ? .asleep : .awake, portVolts: corrected ?? reading.volts, portCalibrated: corrected != nil && calibration.isProven)
+        }
+    }
 
     // MARK: Records
 
@@ -82,14 +104,24 @@ final class TwelveVoltMonitor {
     /// This car's battery changes, load tests, failed starts and code scans.
     var log: TwelveVoltLog { obd.demo != nil ? demoLog : logs.log.car(car) }
 
+    /// Records made while the connected car hadn't said who it is: they follow it once it does.
+    @ObservationIgnored private var unclaimed: Set<UUID> = []
+
     func editLog(_ change: (inout TwelveVoltLog) -> Void) {
-        if obd.demo != nil { change(&demoLog) } else { logs.edit(change) }
+        if obd.demo != nil {
+            change(&demoLog)
+        } else {
+            let before = logs.log.ids
+            logs.edit(change)
+            if obd.elm != nil, obd.vin == nil { unclaimed.formUnion(logs.log.ids.subtracting(before)) }
+        }
         judge()
     }
 
     /// Keeps a scan's result with its date.
-    func keep(modules: [Diagnostics.ModuleCodes], emission: [TroubleCode]?) {
-        let scan = CodeScan(car: car, date: Date(), modules: modules, emission: emission)
+    func keep(modules: [Diagnostics.ModuleCodes], emission: [TroubleCode]?, cleared: Bool = false) {
+        var scan = CodeScan(car: car, date: Date(), modules: modules, emission: emission)
+        if cleared { scan.cleared = true }
         editLog { $0.add(scan) }
     }
 
@@ -101,7 +133,9 @@ final class TwelveVoltMonitor {
     /// What to say in place of a missing charge %.
     var learning: BatteryLearning {
         let log = self.log
-        let missing = latest?.iccu.map { $0.batterySocPercent == nil } ?? (history.last { $0.ldcVolts != nil }?.socPercent == nil)
+        // Only the ICCU answering without it counts as missing.
+        let seen = log.current(history, now: Date()).last { $0.ldcVolts != nil }
+        let missing = latest?.iccu.map { $0.batterySocPercent == nil } ?? seen.map { $0.socPercent == nil } ?? false
         return BatteryLearning.status(battery: log.battery(at: Date()), history: history, missingNow: missing)
     }
 
@@ -116,22 +150,26 @@ final class TwelveVoltMonitor {
     private(set) var leavingAlone = false
     @ObservationIgnored private var incidentCodesAt = Date.distantPast
 
-    var incident: StartIncident? { incidentID.flatMap { id in log.incidents.first { $0.id == id } } }
+    var incident: StartIncident? { incidentID.flatMap { id in (obd.demo != nil ? demoLog : logs.log).incidents.first { $0.id == id } } }
 
     /// Starts one, with whatever voltage is already known.
     func beginIncident() {
         guard incidentID == nil else { return }
         var new = StartIncident(car: car, date: Date())
-        new.lastCharge = [ChargeStore.shared.sessions.last?.updated, history.last { $0.power == .charging }?.date].compactMap { $0 }.max()
+        // Recorded charges don't say which car they were: used only when there's just the one.
+        let onlyCar = obd.demo == nil && Set(store.snapshots.map(\.car)).subtracting([car]).isEmpty
+        new.lastCharge = [onlyCar ? ChargeStore.shared.sessions.last?.updated : nil, history.last { $0.power == .charging }?.date].compactMap { $0 }.max()
         new.lastDrive = history.last { $0.power == .ready }?.date
         if let sample = latest, let volts = sample.volts {
             new.note(.init(date: sample.at, volts: volts, fromPort: sample.voltsFromPort, checked: sample.portCalibrated))
-        } else if let first = obd.firstPortVolts, Date().timeIntervalSince(first.at) < 120 {
+        } else if let first = obd.firstPortVolts.first, Date().timeIntervalSince(first.at) < 120 {
             new.note(portReading(first))
         }
         incidentID = new.id
         incidentCodesAt = .distantPast
         editLog { $0.incidents.append(new) }
+        // Begun before connecting: the car about to answer may not be the last one.
+        if obd.demo == nil, obd.vin == nil { unclaimed.insert(new.id) }
     }
 
     private func portReading(_ raw: (at: Date, volts: Double)) -> StartIncident.Reading {
@@ -173,11 +211,11 @@ final class TwelveVoltMonitor {
 
     /// The voltage as it goes, and the codes once the car answers.
     private func followIncident() async {
-        guard incidentID != nil else { return }
+        guard incident != nil else { return }
         if let sample = latest, let volts = sample.volts {
             let reading = StartIncident.Reading(date: sample.at, volts: volts, fromPort: sample.voltsFromPort, checked: sample.portCalibrated)
             editIncident { $0.note(reading) }
-        } else if incident?.readings.isEmpty == true, let first = obd.firstPortVolts {
+        } else if incident?.readings.isEmpty == true, let first = obd.firstPortVolts.first {
             let reading = portReading(first)
             editIncident { $0.note(reading) }
         }
@@ -301,6 +339,8 @@ final class TwelveVoltMonitor {
     }
 
     private func newSession(_ elm: ELM327?) {
+        // Another connection may be another car: only an incident still open goes on with it.
+        if session != nil { unclaimed.formIntersection(incidentID.map { [$0] } ?? []) }
         session = elm
         sessionIsDemo = obd.demo != nil
         samples = []
@@ -320,7 +360,6 @@ final class TwelveVoltMonitor {
         offSnapshot = nil
         savedAt = nil
         probedAt = nil
-        early = []
         demoLog = sessionIsDemo ? obd.demoScenario.log(now: Date(), car: car) : TwelveVoltLog()
         cancelStartTest()
         // Reconnected while the car is locked and waiting: it's still to be left alone.
@@ -343,6 +382,11 @@ final class TwelveVoltMonitor {
             if !sessionIsDemo { store.refile(visits.all, to: car) }
         }
         if !sessionIsDemo, let vin = obd.vin?.text {
+            if !unclaimed.isEmpty {
+                let ids = unclaimed
+                unclaimed = []
+                logs.edit { $0 = $0.refiling(ids, to: vin) }
+            }
             store.reunite(vin: vin)
             logs.reunite(vin: vin, others: Set(store.snapshots.map(\.car)))
         }
@@ -437,7 +481,6 @@ final class TwelveVoltMonitor {
     private func add(_ sample: TwelveVoltSample) {
         samples.append(sample)
         latest = sample
-        if early.count < TwelveVoltLimits.firstReadings, sample.volts != nil { early.append(sample) }
         noteCharging(sample)
         // Seen in use: whatever was said about how long it had been off no longer holds.
         if rest != .notSure, [.on, .ready, .charging].contains(sample.power) { rest = .notSure }
@@ -456,7 +499,7 @@ final class TwelveVoltMonitor {
         let now = Date()
         let earlier = history.filter { !visits.all.contains($0.id) }
         analysis = TwelveVoltAnalysis(
-            samples: samples, now: now, offFor: rest.seconds, first: TwelveVoltAnalysis.first(early), chargedAgo: chargedAgo,
+            samples: samples, now: now, offFor: rest.seconds, first: firstReadings, chargedAgo: chargedAgo,
             failedStart: log.incidents.last?.date, codes: codes, silentModules: silentModules,
             history: log.current(earlier, now: now), carHistory: earlier, loadTests: log.currentLoadTests(now: now), battery: log.battery(at: now),
             startLowestVolts: startTest?.evidenceVolts, iccuUnsupported: iccuUnsupported
@@ -503,7 +546,7 @@ final class TwelveVoltMonitor {
         defer { readingCodes = false }
         do {
             let found = try await Diagnostics(elm: elm).scanCodes(Diagnostics.twelveVoltModules)
-            guard session === elm else { return }
+            guard session === elm, obd.elm === elm else { return }
             codes = found.flatMap(\.codes)
             silentModules = Diagnostics.missing(from: found, asked: Diagnostics.twelveVoltModules)
             keep(modules: found, emission: nil)

@@ -278,6 +278,12 @@ public struct Diagnostics: Sendable {
         public var codes: [TroubleCode]
         /// It answered, but wouldn't give its codes.
         public var unreadable: Bool
+
+        public init(ecu: ECU, codes: [TroubleCode], unreadable: Bool) {
+            self.ecu = ecu
+            self.codes = codes
+            self.unreadable = unreadable
+        }
     }
 
     /// The names of the modules asked that gave no codes to go by, silent or refusing.

@@ -206,7 +206,7 @@ struct TwelveVoltView: View {
         let asleep = monitor.latest?.power == .asleep
         return Card("Has it been parked for over 3 hours?") {
             if asleep {
-                Picker("Last used", selection: $monitor.rest) {
+                Picker("Last used", selection: $monitor.restChoice) {
                     ForEach(TwelveVoltMonitor.Rest.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)

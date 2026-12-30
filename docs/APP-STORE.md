@@ -58,7 +58,9 @@ CHARGING (E-GMP cars)
 
 DIAGNOSTICS
 • Read and clear trouble codes from every module, with explanations
-• 12 V battery check: is the car charging it, how it looks, a start-up test, and a PDF to show a dealer. Shows the voltage even when the car won't start
+• 12 V battery check: is the car charging it, a start-up test, load test records, and a PDF to show a dealer
+• It won't start: simple steps, with the voltage and codes recorded for you
+• Code history: what each scan found, and what has gone since
 • Raw data browser: every reply byte by byte, with search and export
 • Live data and graphs for every sensor, data recording to CSV (Pro), module identifiers and VIN, trip computer
 

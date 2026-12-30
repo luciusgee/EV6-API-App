@@ -262,6 +262,9 @@ final class OBDService {
         }
     }
 
+    /// The adapter's voltage reading from the moment it connected, uncorrected.
+    @ObservationIgnored private(set) var firstPortVolts: (at: Date, volts: Double)?
+
     /// The adapter's voltage reading, taken while the car is silent: a jump means something has switched on.
     func notePortVolts(_ volts: Double) {
         defer { portVoltsSeen = volts }
@@ -308,11 +311,15 @@ final class OBDService {
         watch = AnswerWatch(startedAt: Date())
         lastBeat = Date()
         portVoltsSeen = nil
+        firstPortVolts = nil
         startHeartbeat(elm)
         do {
             try await elm.initialise()
             guard self.elm === elm else { return }
             adapterVersion = await elm.adapterVersion
+            guard self.elm === elm else { return }
+            // Before anything is asked of the car: with one that won't start, this is the reading that matters.
+            if let volts = (try? await elm.readVoltage())?.value { firstPortVolts = (Date(), volts) }
             guard self.elm === elm else { return }
             await identify(elm)
         } catch {

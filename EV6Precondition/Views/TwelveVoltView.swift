@@ -9,7 +9,7 @@ extension TwelveVoltAnalysis.Verdict {
         case .low, .suspect, .lowNotRested: return .orange
         case .recentlyCharging: return .yellow
         case .notCharging, .flat: return .red
-        case .cantTell: return .gray
+        case .awake, .notRested, .cantTell: return .gray
         }
     }
 
@@ -22,7 +22,8 @@ extension TwelveVoltAnalysis.Verdict {
         case .lowNotRested: return "clock.badge.exclamationmark.fill"
         case .recentlyCharging: return "clock.fill"
         case .notCharging, .flat: return "exclamationmark.octagon.fill"
-        case .cantTell: return "questionmark.circle.fill"
+        case .awake: return "powersleep"
+        case .notRested, .cantTell: return "questionmark.circle.fill"
         }
     }
 
@@ -32,12 +33,14 @@ extension TwelveVoltAnalysis.Verdict {
         case .chargingNormally: return "Charging"
         case .toppedUp: return "Topped up"
         case .restingNormal: return "Normal"
-        case .low: return "Low"
+        case .low: return "Low charge"
         case .lowNotRested: return "Low, not rested"
         case .recentlyCharging: return "Recently charging"
         case .suspect: return "Suspect"
         case .notCharging: return "Not charging"
-        case .flat: return "Flat"
+        case .flat: return "Very low charge"
+        case .awake: return "Awake, not judged"
+        case .notRested: return "Not rested, not judged"
         case .cantTell: return "Not judged"
         }
     }
@@ -103,8 +106,10 @@ struct TwelveVoltView: View {
     @Environment(OBDService.self) private var obd
     @Environment(TwelveVoltMonitor.self) private var monitor
     @State private var sharing = false
+    @State private var sharingDealer = false
     @State private var showingAdapters = false
     @State private var confirmDelete = false
+    @State private var allHistory = false
     /// Two tabs can each have this screen open: each asks for itself.
     @State private var id = UUID().uuidString
 
@@ -124,10 +129,11 @@ struct TwelveVoltView: View {
                 if let analysis = monitor.analysis {
                     TwelveVoltVerdictCard(analysis: analysis)
                     if monitor.latest?.power.isOff == true { restQuestion }
-                    failedStartCard
                 }
+                if let check = monitor.chargingCheck { ChargingCheckCard(check: check) }
+                IncidentsCard()
                 if obd.adapterConnected {
-                    Card("Now") { TwelveVoltFigures(sample: monitor.latest, iccu: obd.iccu, portUnsupported: monitor.portUnsupported, calibration: monitor.calibration) }
+                    Card("Now") { TwelveVoltFigures(sample: monitor.latest, iccu: obd.iccu, portUnsupported: monitor.portUnsupported, calibration: monitor.calibration, learning: monitor.learning.words) }
                 }
                 if let reading = monitor.latest?.iccu {
                     Card("Where the power goes") { TwelveVoltFlow(reading: reading) }
@@ -136,9 +142,13 @@ struct TwelveVoltView: View {
                     Card("Voltage and current") { TwelveVoltTrend(samples: monitor.samples) }
                 }
                 Card("Start-up test") { StartUpTestSection() }
+                BatteryRecordsCard()
                 if !monitor.history.isEmpty {
                     Card("History") {
-                        TwelveVoltHistory(history: monitor.history)
+                        TwelveVoltHistory(history: monitor.history, rows: allHistory ? 200 : 8, log: monitor.log)
+                        if monitor.history.count > 8 {
+                            Button(allHistory ? "Show fewer" : "Show all \(monitor.history.count)") { allHistory.toggle() }.font(.footnote)
+                        }
                         if obd.demo == nil {
                             Button("Delete this car's history", role: .destructive) { confirmDelete = true }
                                 .font(.footnote)
@@ -161,8 +171,13 @@ struct TwelveVoltView: View {
                 ConnectionButton(showingAdapters: $showingAdapters)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { sharing = true } label: { Label("Share report", systemImage: "square.and.arrow.up") }
-                    .disabled(monitor.analysis == nil && monitor.history.isEmpty)
+                Menu {
+                    Button("12 V report") { sharing = true }
+                        .disabled(monitor.analysis == nil && monitor.history.isEmpty)
+                    Button("Full report for the dealer") { sharingDealer = true }
+                } label: {
+                    Label("Share report", systemImage: "square.and.arrow.up")
+                }
             }
         }
         .liveSensors((TwelveVoltSample.sensorIDs + ["odometer"]).filter { obd.sensor($0) != nil }, screen: "twelve-volt-\(id)")
@@ -177,6 +192,7 @@ struct TwelveVoltView: View {
             if monitor.startTestRunning { monitor.closeStartTest() }
         }
         .sheet(isPresented: $sharing) { TwelveVoltReportSheet() }
+        .sheet(isPresented: $sharingDealer) { DealerReportSheet() }
         .sheet(isPresented: $showingAdapters) { AdapterPicker(link: obd.link) }
         .confirmationDialog("Delete this car's 12 V history?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { TwelveVoltStore.shared.delete(Set(monitor.history.map(\.id))) }
@@ -187,11 +203,21 @@ struct TwelveVoltView: View {
 
     private var restQuestion: some View {
         @Bindable var monitor = monitor
-        return Card("When was it last driven or charging?") {
-            Picker("Last used", selection: $monitor.rest) {
-                ForEach(TwelveVoltMonitor.Rest.allCases) { Text($0.title).tag($0) }
+        let asleep = monitor.latest?.power == .asleep
+        return Card("Has it been parked for over 3 hours?") {
+            if asleep {
+                Picker("Last used", selection: $monitor.rest) {
+                    ForEach(TwelveVoltMonitor.Rest.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Text("Over 3 hours means parked, locked and not charging for all of that time. Only you can know: a car that doesn't answer isn't proof. The app then uses its first reading after connecting.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("The car is awake, so the battery can't be judged now however long it was parked. Even a new battery reads low like this.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
-            .pickerStyle(.segmented)
             if let seen = monitor.seenCharging {
                 Label("Recently charging: the app saw it at \(seen.formatted(date: .omitted, time: .shortened)).", systemImage: "bolt.fill")
                     .font(.subheadline)
@@ -202,25 +228,6 @@ struct TwelveVoltView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Text("The voltage only means much once the car has been locked and left for a few hours, without charging.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    /// Marked by hand: the app is rarely connected when a car won't start.
-    private var failedStartCard: some View {
-        Card("Has it failed to start lately?") {
-            Toggle("It failed to start", isOn: Binding(
-                get: { monitor.failedStart != nil },
-                set: { monitor.failedStart = $0 ? Date() : nil }
-            ))
-            if let when = monitor.failedStart {
-                DatePicker("When", selection: Binding(get: { when }, set: { monitor.failedStart = $0 }), in: ...Date(), displayedComponents: [.date, .hourAndMinute])
-                Text("Kept in the report, and the advice to load test the battery stays up for 30 days.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -228,6 +235,7 @@ struct TwelveVoltView: View {
     private var codes: some View {
         if let list = monitor.codes {
             let related = list.filter(\.concernsTwelveVolt)
+            let gone = monitor.codeHistory.filter { !$0.isPresent && $0.code.concernsTwelveVolt }
             if related.isEmpty {
                 Text(monitor.silentModules.isEmpty ? "None. Every module asked gave its codes: \(Self.asked)." : "No codes from the modules that answered, but not every module did.")
                     .font(.subheadline)
@@ -237,6 +245,7 @@ struct TwelveVoltView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
+            ForEach(gone) { CodeHistoryRow(item: $0) }
             ForEach(related) { code in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(code.displayCode).font(.body.monospaced().weight(.semibold))
@@ -262,6 +271,10 @@ struct TwelveVoltView: View {
         }
         .buttonStyle(.bordered)
         .disabled(obd.carState != .connected || monitor.readingCodes)
+        NavigationLink { CodeHistoryView() } label: { Label("Code history", systemImage: "clock.arrow.circlepath").font(.subheadline) }
+        Label(CodeHistory.saveFirst, systemImage: "exclamationmark.bubble")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
     }
 }
 
@@ -303,6 +316,8 @@ struct TwelveVoltFigures: View {
     var iccu: ICCU.Availability?
     var portUnsupported = false
     var calibration: PortCalibration?
+    /// What to say when the car gives no charge %.
+    var learning: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -313,7 +328,8 @@ struct TwelveVoltFigures: View {
             } else if let r = sample?.iccu {
                 row("12 V battery", volts(r.batteryVolts))
                 row("Battery current (+ charging)", amps(r.batteryAmps, signed: true))
-                row("Battery charge", r.batterySocPercent.map { String(format: "%.0f%%", $0) } ?? "–")
+                row("Battery charge", r.batterySocPercent.map { String(format: "%.0f%%", $0) } ?? "Not given by the car")
+                if r.batterySocPercent == nil, let learning { note(learning) }
                 row("Battery temperature", r.batteryTempC.map { String(format: "%.0f °C", $0) } ?? "–")
                 row("ICCU output", "\(volts(r.ldcVolts)), \(amps(r.ldcAmps))")
                 row("ICCU input (main battery)", r.ldcInputVolts.map { String(format: "%.0f V", $0) } ?? "–")
@@ -452,6 +468,8 @@ struct TwelveVoltHistory: View {
     let history: [TwelveVoltSnapshot]
     var rows = 8
     var showsChart = true
+    /// To label each entry with its battery.
+    var log = TwelveVoltLog()
 
     private var off: [TwelveVoltSnapshot] { history.filter { $0.power.isOff && $0.volts != nil } }
 
@@ -462,7 +480,8 @@ struct TwelveVoltHistory: View {
                     LineMark(x: .value("Date", s.date), y: .value("Volts", s.volts ?? 0))
                         .foregroundStyle(Color.gray.opacity(0.5))
                     PointMark(x: .value("Date", s.date), y: .value("Volts", s.volts ?? 0))
-                        .foregroundStyle(s.isLowAtRest ? Color.orange : Color.green)
+                        // Only a rested reading says anything about the battery.
+                        .foregroundStyle(s.restedVolts == nil ? Color.gray : s.isLowAtRest ? Color.orange : Color.green)
                 }
                 .chartYScale(domain: AxisRange.around(off.compactMap(\.volts)))
                 .chartYAxisLabel("V with the car off")
@@ -479,7 +498,7 @@ struct TwelveVoltHistory: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     VStack(alignment: .trailing, spacing: 1) {
                         Text(volts(s.volts)).font(.subheadline.weight(.semibold)).monospacedDigit()
-                        Text(s.verdict.short).font(.caption).foregroundStyle(s.verdict.color).multilineTextAlignment(.trailing)
+                        Text(s.shownVerdict.short).font(.caption).foregroundStyle(s.shownVerdict.color).multilineTextAlignment(.trailing)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 110, alignment: .trailing)
@@ -499,10 +518,11 @@ struct TwelveVoltHistory: View {
     private func detail(_ s: TwelveVoltSnapshot) -> String {
         var parts = [s.power.words]
         if s.batteryVolts == nil, s.portVolts != nil { parts.append(s.portCalibrated == true ? "at the OBD port, corrected" : "at the OBD port, not checked") }
-        if s.power.isOff { parts.append(s.rested == true ? "rested" : s.recentlyCharged == true ? "recently charging" : s.rested == false ? "not rested" : "not known to be rested") }
+        if s.power.isOff { parts.append(s.restedVolts != nil ? "rested" : s.recentlyCharged == true ? "recently charging" : s.rested == false ? "not rested" : "not known to be rested") }
         if let a = s.batteryAmps { parts.append(amps(a, signed: true)) }
         if let soc = s.socPercent { parts.append(String(format: "%.0f%%", soc)) }
         if let low = s.startLowestVolts { parts.append(String(format: "start-up low %.1f V", low)) }
+        if let battery = log.batteryLabel(at: s.date) { parts.append(battery) }
         if s.vinUnread == true { parts.append("VIN not read at the time") }
         return parts.joined(separator: " · ")
     }
@@ -525,12 +545,15 @@ private struct StartUpTestSection: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else if test.isWeak {
-                        Label(String(format: "%.1f V is very low. Try the start once only; if it fails, charge the 12 V battery instead of trying again.", resting), systemImage: "exclamationmark.triangle.fill")
+                        Label(String(format: "%.1f V is low enough that the car may not start, whatever the reason. Try once only.", resting), systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(.orange)
                     }
                 }
                 StartUpFigures(test: test)
+                if let comparison = monitor.startComparison {
+                    Text(comparison.words).font(.footnote).foregroundStyle(.secondary)
+                }
                 if monitor.startTestRunning {
                     if test.phase == .waiting, obd.demo != nil {
                         Button("Press Start (demo car)") { monitor.pressDemoStart() }
@@ -555,7 +578,7 @@ private struct StartUpTestSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text(StartUpTest.samplingNote + " One start is enough: don't repeat it on a weak battery.")
+            Text(StartUpTest.samplingNote + " One start is enough.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

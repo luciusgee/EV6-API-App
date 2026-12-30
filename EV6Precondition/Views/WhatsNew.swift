@@ -23,6 +23,14 @@ enum WhatsNew {
     }
 
     static let releases: [Release] = [
+        Release(number: 10, title: "No more blaming the battery", items: [
+            Item("powersleep", "Awake means can't judge", "A good battery and a brand-new one read the same with the car awake, so the app no longer draws anything from it. It judges only the first reading after you confirm 3 hours parked, and calls it low charge, with every possible cause."),
+            Item("exclamationmark.triangle.fill", "It won't start", "Big, simple steps for a car that won't start. It records the voltage straight away and the codes once the car answers. On the Car tab when not connected, and on the 12 V screen."),
+            Item("minus.plus.batteryblock.fill", "Battery changes and load tests", "Record a new battery and any load test, with a photo. History is labelled by battery, and the app watches for the charge % coming back."),
+            Item("clock.arrow.circlepath", "Code history", "Every scan is kept with its date. A code that has gone says No longer present, and you can add ones from before."),
+            Item("bolt.car.fill", "Charging check", "Plugged in and charging, the 12 V screen says whether the 12 V battery is being topped up too, or that it can't confirm it."),
+            Item("doc.text.fill", "Full report for the dealer", "Timeline, incidents, voltages, load tests, codes and battery changes in one PDF, with the app's own conclusions kept separate. It's in the share menu on the 12 V screen."),
+        ]),
         Release(number: 9, title: "Your whole history, in one place", items: [
             Item("tray.full", "Missing entries come back", "An entry saved when the car's VIN hadn't been read was filed under a different car. Those are returned to your history, and an unread VIN no longer looks like a new car."),
             Item("doc.richtext", "Reports without cut-off lines", "Long history lines wrap in the PDF."),

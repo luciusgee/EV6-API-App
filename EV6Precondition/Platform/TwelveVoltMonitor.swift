@@ -70,11 +70,127 @@ final class TwelveVoltMonitor {
     /// When the 12 V battery was last seen charging, by driving, a charger or a top-up.
     private(set) var chargedAt: Date?
     @ObservationIgnored private var chargedSavedAt: Date?
-    /// When the user says the car failed to start.
-    var failedStart: Date? {
-        didSet {
-            if !sessionIsDemo, failedStart != oldValue { Self.remember(failedStart, Self.failedKey, car) }
-            judge()
+    /// Whether the readings were trusted as rested is settled by the first few after connecting.
+    @ObservationIgnored private var early: [TwelveVoltSample] = []
+
+    // MARK: Records
+
+    private let logs = TwelveVoltLogStore.shared
+    /// The demo car's records: made up, never saved.
+    private var demoLog = TwelveVoltLog()
+
+    /// This car's battery changes, load tests, failed starts and code scans.
+    var log: TwelveVoltLog { obd.demo != nil ? demoLog : logs.log.car(car) }
+
+    func editLog(_ change: (inout TwelveVoltLog) -> Void) {
+        if obd.demo != nil { change(&demoLog) } else { logs.edit(change) }
+        judge()
+    }
+
+    /// Keeps a scan's result with its date.
+    func keep(modules: [Diagnostics.ModuleCodes], emission: [TroubleCode]?) {
+        let scan = CodeScan(car: car, date: Date(), modules: modules, emission: emission)
+        editLog { $0.add(scan) }
+    }
+
+    var codeHistory: [CodeHistory] {
+        let log = self.log
+        return CodeHistory.from(log.scans, batteries: log.batteries)
+    }
+
+    /// What to say in place of a missing charge %.
+    var learning: BatteryLearning {
+        let log = self.log
+        let missing = latest?.iccu.map { $0.batterySocPercent == nil } ?? (history.last { $0.ldcVolts != nil }?.socPercent == nil)
+        return BatteryLearning.status(battery: log.battery(at: Date()), history: history, missingNow: missing)
+    }
+
+    /// Plugged in and charging: is the 12 V battery looked after too?
+    var chargingCheck: ChargingCheck? { ChargingCheck.judge(samples, now: Date()) }
+
+    // MARK: It won't start
+
+    /// The incident being recorded.
+    private(set) var incidentID: UUID?
+    /// The car is locked and waiting: its modules aren't asked anything, so the app doesn't keep it awake.
+    private(set) var leavingAlone = false
+    @ObservationIgnored private var incidentCodesAt = Date.distantPast
+
+    var incident: StartIncident? { incidentID.flatMap { id in log.incidents.first { $0.id == id } } }
+
+    /// Starts one, with whatever voltage is already known.
+    func beginIncident() {
+        guard incidentID == nil else { return }
+        var new = StartIncident(car: car, date: Date())
+        new.lastCharge = [ChargeStore.shared.sessions.last?.updated, history.last { $0.power == .charging }?.date].compactMap { $0 }.max()
+        new.lastDrive = history.last { $0.power == .ready }?.date
+        if let sample = latest, let volts = sample.volts {
+            new.note(.init(date: sample.at, volts: volts, fromPort: sample.voltsFromPort, checked: sample.portCalibrated))
+        } else if let first = obd.firstPortVolts, Date().timeIntervalSince(first.at) < 120 {
+            new.note(portReading(first))
+        }
+        incidentID = new.id
+        incidentCodesAt = .distantPast
+        editLog { $0.incidents.append(new) }
+    }
+
+    private func portReading(_ raw: (at: Date, volts: Double)) -> StartIncident.Reading {
+        let corrected = calibration.corrected(raw.volts)
+        return .init(date: raw.at, volts: corrected ?? raw.volts, fromPort: true, checked: corrected != nil && calibration.isProven)
+    }
+
+    func editIncident(_ change: (inout StartIncident) -> Void) {
+        guard var i = incident else { return }
+        let before = i
+        change(&i)
+        guard i != before else { return }
+        editLog { $0.incidents = TwelveVoltLog.upserting(i, in: $0.incidents) }
+    }
+
+    /// Stops asking the car anything while it's locked, then goes back to it.
+    func leaveAlone(_ on: Bool) {
+        guard leavingAlone != on else { return }
+        leavingAlone = on
+        if on {
+            obd.pauseLive()
+        } else {
+            obd.resumeLive()
+            if obd.elm != nil, obd.carState != .connected { Task { await obd.retryCar() } }
+        }
+    }
+
+    func endIncident() {
+        leaveAlone(false)
+        incidentID = nil
+    }
+
+    /// Throws away one opened by mistake.
+    func discardIncident() {
+        let id = incidentID
+        endIncident()
+        editLog { log in log.incidents.removeAll { $0.id == id } }
+    }
+
+    /// The voltage as it goes, and the codes once the car answers.
+    private func followIncident() async {
+        guard incidentID != nil else { return }
+        if let sample = latest, let volts = sample.volts {
+            let reading = StartIncident.Reading(date: sample.at, volts: volts, fromPort: sample.voltsFromPort, checked: sample.portCalibrated)
+            editIncident { $0.note(reading) }
+        } else if incident?.readings.isEmpty == true, let first = obd.firstPortVolts {
+            let reading = portReading(first)
+            editIncident { $0.note(reading) }
+        }
+        guard incident?.codes == nil, !leavingAlone, obd.carState == .connected, !readingCodes, Date().timeIntervalSince(incidentCodesAt) > 20 else { return }
+        incidentCodesAt = Date()
+        let elm = obd.elm
+        await readCodes()
+        guard let codes, codesError == nil, session === elm else { return }
+        let silent = silentModules
+        editIncident {
+            $0.codes = codes
+            $0.codesAt = Date()
+            $0.silentModules = silent
         }
     }
 
@@ -89,7 +205,6 @@ final class TwelveVoltMonitor {
     }
 
     private static let chargedKey = "twelveVoltChargedAt"
-    private static let failedKey = "failedStarts"
 
     private static func remember(_ date: Date?, _ key: String, _ car: String) {
         var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
@@ -113,13 +228,11 @@ final class TwelveVoltMonitor {
         chargedSavedAt = nil
         if sessionIsDemo {
             chargedAt = obd.demoScenario.chargedAgo.map { Date().addingTimeInterval(-$0) }
-            failedStart = nil
             return
         }
         let saved = Self.recall(Self.chargedKey, car)
         // Charges recorded on the Charging screen count too.
         chargedAt = [saved, ChargeStore.shared.sessions.last?.updated].compactMap { $0 }.max()
-        failedStart = Self.recall(Self.failedKey, car)
     }
 
     /// Notes the 12 V battery being charged now, whatever is doing it.
@@ -207,25 +320,37 @@ final class TwelveVoltMonitor {
         offSnapshot = nil
         savedAt = nil
         probedAt = nil
+        early = []
+        demoLog = sessionIsDemo ? obd.demoScenario.log(now: Date(), car: car) : TwelveVoltLog()
         cancelStartTest()
+        // Reconnected while the car is locked and waiting: it's still to be left alone.
+        if leavingAlone { obd.pauseLive() }
         demoHistory = sessionIsDemo ? obd.demoScenario.history(now: Date(), car: car) : []
         rest = sessionIsDemo && obd.demoScenario.offFor != nil ? .hours : .notSure
     }
 
     /// One reading. Leaves the adapter alone while a run is being timed or the start-up test has it.
     private func tick() async {
+        await read()
+        await followIncident()
+    }
+
+    private func read() async {
         if session !== obd.elm { newSession(obd.elm) }
         // The car says who it is a moment after connecting, or later if it missed the question.
         if marksCar != car {
             loadMarks()
             if !sessionIsDemo { store.refile(visits.all, to: car) }
         }
-        if !sessionIsDemo, let vin = obd.vin?.text { store.reunite(vin: vin) }
+        if !sessionIsDemo, let vin = obd.vin?.text {
+            store.reunite(vin: vin)
+            logs.reunite(vin: vin, others: Set(store.snapshots.map(\.car)))
+        }
         defer { expire() }
         guard let elm = obd.elm, obd.run == nil, startTest == nil || testLoop == nil else { return }
         let state = obd.carState
         guard state != .connecting, state != .disconnected else { return }
-        if obd.iccu == .asleep, state == .connected, Date().timeIntervalSince(probedAt ?? .distantPast) > 20 {
+        if !leavingAlone, obd.iccu == .asleep, state == .connected, Date().timeIntervalSince(probedAt ?? .distantPast) > 20 {
             probedAt = Date()
             await obd.probeICCU()
         }
@@ -279,6 +404,12 @@ final class TwelveVoltMonitor {
         calibration = known
     }
 
+    /// How this start's lowest compares with the car's own earlier ones.
+    var startComparison: StartUpComparison? {
+        guard let lowest = startTest?.evidenceVolts else { return nil }
+        return StartUpComparison.of(lowest, history: history.filter { !visits.all.contains($0.id) })
+    }
+
     /// Compares one reading of the adapter's with the car's own, when the car's is a few seconds old at most.
     private func learn(_ port: Double) {
         let now = Date()
@@ -306,6 +437,7 @@ final class TwelveVoltMonitor {
     private func add(_ sample: TwelveVoltSample) {
         samples.append(sample)
         latest = sample
+        if early.count < TwelveVoltLimits.firstReadings, sample.volts != nil { early.append(sample) }
         noteCharging(sample)
         // Seen in use: whatever was said about how long it had been off no longer holds.
         if rest != .notSure, [.on, .ready, .charging].contains(sample.power) { rest = .notSure }
@@ -320,10 +452,13 @@ final class TwelveVoltMonitor {
 
     private func judge() {
         guard session != nil else { return }
+        let log = self.log
+        let now = Date()
+        let earlier = history.filter { !visits.all.contains($0.id) }
         analysis = TwelveVoltAnalysis(
-            samples: samples, now: Date(), offFor: rest.seconds, chargedAgo: chargedAgo,
-            failedStartAgo: failedStart.map { Date().timeIntervalSince($0) }, codes: codes, silentModules: silentModules,
-            history: history.filter { !visits.all.contains($0.id) },
+            samples: samples, now: now, offFor: rest.seconds, first: TwelveVoltAnalysis.first(early), chargedAgo: chargedAgo,
+            failedStart: log.incidents.last?.date, codes: codes, silentModules: silentModules,
+            history: log.current(earlier, now: now), carHistory: earlier, loadTests: log.currentLoadTests(now: now), battery: log.battery(at: now),
             startLowestVolts: startTest?.evidenceVolts, iccuUnsupported: iccuUnsupported
         )
     }
@@ -338,13 +473,14 @@ final class TwelveVoltMonitor {
         guard force || before == nil || sample.at.timeIntervalSince(savedAt ?? .distantPast) >= 15 else { return }
         savedAt = sample.at
         if sample.power.isOff { offSnapshot = entry.id }
-        let rested: Bool? = sample.power.isOff ? (rest == .notSure ? nil : TwelveVoltAnalysis.isRested(sample.power, offFor: rest.seconds, chargedAgo: chargedAgo)) : nil
+        let rested: Bool? = sample.power.isOff ? (analysis.restedVolts != nil ? true : rest == .notSure ? nil : false) : nil
         var snapshot = TwelveVoltSnapshot(
             date: sample.at, car: car, sample: sample, rested: rested, verdict: analysis.verdict,
             startLowestVolts: before?.startLowestVolts, odometerKm: obd.latest["odometer"] ?? before?.odometerKm
         )
         snapshot.id = entry.id
         snapshot.since = entry.since
+        snapshot.restedVolts = sample.power == .asleep ? analysis.restedVolts : nil
         snapshot.recentlyCharged = chargedAgo.map { $0 < TwelveVoltLimits.restedAfter } ?? false
         store.upsert(snapshot)
     }
@@ -370,6 +506,7 @@ final class TwelveVoltMonitor {
             guard session === elm else { return }
             codes = found.flatMap(\.codes)
             silentModules = Diagnostics.missing(from: found, asked: Diagnostics.twelveVoltModules)
+            keep(modules: found, emission: nil)
         } catch {
             guard session === elm else { return }
             codesError = (error as? OBDError)?.description.capitalizingFirst ?? error.localizedDescription

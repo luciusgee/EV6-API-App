@@ -8,14 +8,14 @@ enum TwelveVoltPDF {
 
     static func make(
         analysis: TwelveVoltAnalysis?, sample: TwelveVoltSample?, calibration: PortCalibration, iccu: ICCU.Availability?, samples: [TwelveVoltSample], startTest: StartUpTest?,
-        codes: [TroubleCode]?, silentModules: [String], history: [TwelveVoltSnapshot], car: String, vin: String?, odometerKm: Double?, miles: Bool, demo: Bool
+        codes: [TroubleCode]?, silentModules: [String], history: [TwelveVoltSnapshot], log: TwelveVoltLog, learning: String?, car: String, vin: String?, odometerKm: Double?, miles: Bool, demo: Bool
     ) -> URL? {
         var first: [AnyView] = [AnyView(CarCard(car: car, vin: vin, odometer: odometerKm.map { DisplayText.distance(km: $0, miles: miles) }))]
         if let analysis {
             first.append(AnyView(Card("The app's interpretation") { TwelveVoltVerdictCard(analysis: analysis) }))
         }
         var details: [AnyView] = []
-        if let sample { details.append(AnyView(Card("Readings") { TwelveVoltFigures(sample: sample, iccu: iccu, calibration: calibration) })) }
+        if let sample { details.append(AnyView(Card("Readings") { TwelveVoltFigures(sample: sample, iccu: iccu, calibration: calibration, learning: learning) })) }
         if samples.count > 2 { details.append(AnyView(Card("Voltage and current") { TwelveVoltTrend(samples: samples) })) }
         details.append(AnyView(CodesCard(codes: codes, silent: silentModules)))
         if let startTest, startTest.points.count > 2 {
@@ -29,8 +29,8 @@ enum TwelveVoltPDF {
         let shown = Array(history.suffix(21))
         for (n, end) in stride(from: shown.count, to: 0, by: -7).enumerated() {
             let part = Array(shown[max(0, end - 7)..<end])
-            if n == 0 { details.append(AnyView(Card("History") { TwelveVoltHistory(history: part, rows: 7, showsChart: false) })) }
-            else { details.append(AnyView(Card("History (continued)") { TwelveVoltHistory(history: part, rows: 7, showsChart: false) })) }
+            if n == 0 { details.append(AnyView(Card("History") { TwelveVoltHistory(history: part, rows: 7, showsChart: false, log: log) })) }
+            else { details.append(AnyView(Card("History (continued)") { TwelveVoltHistory(history: part, rows: 7, showsChart: false, log: log) })) }
         }
         if history.filter({ $0.power.isOff && $0.volts != nil }).count >= 2 {
             details.append(AnyView(Card("Voltage with the car off") { TwelveVoltHistory(history: history, rows: 0) }))
@@ -39,7 +39,7 @@ enum TwelveVoltPDF {
     }
 }
 
-private struct CarCard: View {
+struct CarCard: View {
     let car: String
     let vin: String?
     let odometer: String?
@@ -120,7 +120,7 @@ struct TwelveVoltReportSheet: View {
         let vin = prefs.vin.map { fullVIN ? $0 : VIN.masked($0) }
         pdf = TwelveVoltPDF.make(
             analysis: monitor.latest == nil ? nil : monitor.analysis, sample: monitor.latest, calibration: monitor.calibration, iccu: obd.iccu, samples: monitor.samples,
-            startTest: monitor.startTest, codes: monitor.codes, silentModules: monitor.silentModules, history: monitor.history, car: prefs.model.fullName, vin: vin,
+            startTest: monitor.startTest, codes: monitor.codes, silentModules: monitor.silentModules, history: monitor.history, log: monitor.log, learning: monitor.learning.words, car: prefs.model.fullName, vin: vin,
             odometerKm: obd.latest["odometer"] ?? monitor.history.last { $0.odometerKm != nil }?.odometerKm,
             miles: prefs.useMiles, demo: obd.demo != nil
         )

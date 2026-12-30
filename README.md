@@ -15,10 +15,10 @@ The project began as EV6 Precondition, a Kia Connect app. HANDOVER.md, FUNCTIONS
 ## What the app does
 
 - **Car:** the car drawn from its own live data, a 12 V card, gauges.
-- **12 V battery:** whether the ICCU is charging it, a verdict with its reasons, live figures, a start-up test, history per car and a PDF report. The voltage at the OBD port (`ATRV`) shows even with the car asleep. Verdict thresholds are in `TwelveVoltLimits`; they are rules of thumb, not the maker's limits.
+- **12 V battery:** whether the ICCU is charging it, a verdict with its reasons, live figures, a start-up test compared with the car's own earlier ones, history labelled by battery, load tests, failed starts, and PDF reports. It never judges the battery while the car is awake: a good and a brand-new battery read the same then. "Suspect" takes repeated rested lows or a failed load test (`TwelveVoltAnalysis`, `TwelveVoltLog`). The voltage at the OBD port (`ATRV`) shows even with the car asleep. Verdict thresholds are in `TwelveVoltLimits`; they are rules of thumb, not the maker's limits.
 - **Battery:** state of health, every cell and module, and a PDF report.
 - **Performance:** 0–60, quarter mile, in-gear, braking, and a GPS lap timer.
-- **Codes:** every module's codes, OBD-II stored, pending and permanent codes, a 12 V quick scan, save and share, clear.
+- **Codes:** every module's codes, OBD-II stored, pending and permanent codes, a 12 V quick scan, a dated history of every scan, save and share, clear.
 - **More:** charging, live graphs and CSV recording, all sensors, raw data, modules and VIN, trip computer, and a demo car with selectable 12 V situations.
 
 Apart from clearing trouble codes, which always asks first, the app only reads. It never requests identifiers that aren't on its known list.

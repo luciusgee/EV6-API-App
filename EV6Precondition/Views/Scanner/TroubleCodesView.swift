@@ -13,6 +13,7 @@ enum ScanSafety {
 struct TroubleCodesView: View {
     @Environment(OBDService.self) private var obd
     @Environment(Preferences.self) private var prefs
+    @Environment(TwelveVoltMonitor.self) private var monitor
     @State private var modules: [Diagnostics.ModuleCodes] = []
     @State private var emission: [TroubleCode] = []
     /// The connection these codes came from: they're never shown, shared or cleared against another car.
@@ -47,6 +48,7 @@ struct TroubleCodesView: View {
             NotConnectedHint()
             if all.contains(where: \.isICCURecallCode) { recallBanner }
             scanSection
+            historySection
             if !stored.isEmpty {
                 Section("Emission codes (OBD-II)") {
                     ForEach(stored) { code in CodeRow(code: code) { detail = code } }
@@ -153,6 +155,7 @@ struct TroubleCodesView: View {
         vin = prefs.vin
         lastScan = scan
         readAt = Date()
+        monitor.keep(modules: modules, emission: scan == .twelveVolt || emissionMissed ? nil : emission)
     }
 
     private var asked: String {
@@ -187,6 +190,19 @@ struct TroubleCodesView: View {
                         .font(.subheadline)
                 }
             }
+        }
+    }
+
+    /// Codes seen before that have gone, so an empty list doesn't look as if nothing ever happened.
+    private var historySection: some View {
+        let gone = monitor.codeHistory.filter { !$0.isPresent }
+        return Section {
+            ForEach(gone.prefix(3)) { CodeHistoryRow(item: $0) }
+            NavigationLink { CodeHistoryView() } label: { Label("Code history", systemImage: "clock.arrow.circlepath") }
+        } header: {
+            if !gone.isEmpty { Text("No longer present") }
+        } footer: {
+            Text("Every scan is kept with its date. " + CodeHistory.saveFirst)
         }
     }
 
@@ -267,6 +283,7 @@ struct TroubleCodesView: View {
         lastScan = nil
         guard let found = await readEmission(Diagnostics(elm: elm)), obd.elm === elm else { return }
         emission = found
+        emissionMissed = false
         finished(.generic, elm)
     }
 

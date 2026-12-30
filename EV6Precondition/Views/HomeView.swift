@@ -159,6 +159,7 @@ private struct LiveChargeCard: View {
 private struct ConnectPrompt: View {
     @Environment(OBDService.self) private var obd
     @Binding var showingAdapters: Bool
+    @State private var wontStart = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -187,7 +188,12 @@ private struct ConnectPrompt: View {
                 }
             }
             .controlSize(.large)
+            Button { wontStart = true } label: {
+                Label("It won't start", systemImage: "exclamationmark.triangle.fill").font(.subheadline.weight(.semibold))
+            }
+            .tint(.orange)
         }
+        .fullScreenCover(isPresented: $wontStart) { WontStartView() }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))

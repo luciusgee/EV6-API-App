@@ -181,7 +181,7 @@ enum AboutText {
     static let privacy = """
     \(AppInfo.name) collects nothing. There are no accounts, no analytics, no tracking and no adverts.
 
-    Everything the app reads from your car (live data, battery reports, runs, laps, charges, recordings, your VIN any failed start you mark, and a short history of the 12 V battery at each visit) is stored only on this iPhone, and goes nowhere unless you share it yourself. You can delete the 12 V history on its screen. Raw data replies are kept only until you disconnect. The 12 V report, code list and raw data export mask your VIN unless you choose to include it.
+    Everything the app reads from your car (live data, battery reports, runs, laps, charges, recordings, your VIN, a short history of the 12 V battery at each visit, trouble code scans, and any battery changes, load tests, photos and failed starts you add) is stored only on this iPhone, and goes nowhere unless you share it yourself. You can delete each of these on its screen. A load test photo is one you pick; the app sees no others, and keeps a copy without its location. Raw data replies are kept only until you disconnect. The 12 V reports, code list and raw data export mask your VIN unless you choose to include it.
 
     Bluetooth is used only to talk to your OBD adapter. Location is used only by the lap timer, while you set up or run a session (even if you switch tabs during one), to see when you cross your start/finish line. Motion is used only to feel the moment the car pulls away during a timed run.
 

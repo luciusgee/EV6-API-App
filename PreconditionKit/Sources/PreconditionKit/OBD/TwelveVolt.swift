@@ -370,7 +370,7 @@ public struct VisitLog: Sendable {
             ids = [:]
         }
         guard let since, at.timeIntervalSince(since) >= Self.settles else { return nil }
-        let judged = verdict != .cantTell
+        let judged = ![.cantTell, .awake, .notRested].contains(verdict)
         if !judged, ids.keys.contains(where: { $0 != Self.unjudged }) { return nil }
         let key = judged ? verdict.rawValue : Self.unjudged
         // A stretch that couldn't be judged at first is the same one once it can.
@@ -672,12 +672,6 @@ public struct TwelveVoltAnalysis: Equatable, Sendable {
     }
 
     // MARK: Off
-
-    /// Whether a voltage with the car off says much: hours since it was used or charged, and asleep.
-    public static func isRested(_ power: CarPower?, offFor: Double?, chargedAgo: Double?) -> Bool {
-        typealias L = TwelveVoltLimits
-        return power == .asleep && (offFor ?? 0) >= L.restedAfter && (chargedAgo ?? .infinity) >= L.restedAfter
-    }
 
     private mutating func judgeAwake(_ trend: [TwelveVoltSample]) {
         typealias L = TwelveVoltLimits

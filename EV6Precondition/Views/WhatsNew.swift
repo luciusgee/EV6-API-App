@@ -23,6 +23,11 @@ enum WhatsNew {
     }
 
     static let releases: [Release] = [
+        Release(number: 9, title: "Your whole history, in one place", items: [
+            Item("tray.full", "Missing entries come back", "An entry saved when the car's VIN hadn't been read was filed under a different car. Those are returned to your history, and an unread VIN no longer looks like a new car."),
+            Item("doc.richtext", "Reports without cut-off lines", "Long history lines wrap in the PDF."),
+            Item("chart.xyaxis.line", "Steadier voltage graphs", "12 V graphs always span at least half a volt, so tiny noise no longer looks like a dip."),
+        ]),
         Release(number: 8, title: "History that tells the truth", items: [
             Item("clock.arrow.circlepath", "A new entry when the car changes", "Driving, charging and off are each kept as their own entry, with the time of the readings shown. Before, a later reading could appear under an earlier time."),
             Item("bolt.batteryblock", "Main battery voltage is back", "Where the power goes shows the voltage going into the ICCU again."),

@@ -24,7 +24,8 @@ enum ReportPDF {
         for (i, cards) in pages.enumerated() {
             let view = PageFrame(title: title, caveat: caveat, number: i + 1, of: pages.count, car: car, date: date, generated: generated, demo: demo) {
                 VStack(alignment: .leading, spacing: gap) {
-                    ForEach(cards.indices, id: \.self) { cards[$0] }
+                    // At its full height: squeezed, a card would cut its text short.
+                    ForEach(cards.indices, id: \.self) { cards[$0].fixedSize(horizontal: false, vertical: true) }
                 }
             }
             let renderer = ImageRenderer(content: view)

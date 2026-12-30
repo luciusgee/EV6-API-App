@@ -209,6 +209,8 @@ final class OBDService {
         guard !livePaused, !recovering, carState != .connecting, !wanted.isEmpty else { return }
         if identified, live, state == .silent { carWentQuiet() }
         if identified, !live { restartIfNeeded() }
+        await readMissingVIN(elm)
+        guard self.elm === elm else { return }
         guard watch.shouldRecover(at: now) else { return }
         // Setting the adapter up takes a second or two: never in the middle of a timed run.
         if case .running? = run?.state { return }
@@ -239,6 +241,26 @@ final class OBDService {
     }
 
     private static let sleepingAttempts = 5
+
+    @ObservationIgnored private var vinTries = 0
+    @ObservationIgnored private var vinTriedAt = Date.distantPast
+
+    /// The VIN can be missed on connecting (a module still waking, or just after a battery change). Asks
+    /// again a few times, so readings end up with the right car.
+    private func readMissingVIN(_ elm: ELM327) async {
+        guard identified, answersEGMP, vin == nil, answering, vinTries < 6, Date().timeIntervalSince(vinTriedAt) > 15 else { return }
+        if case .running? = run?.state { return }
+        vinTries += 1
+        vinTriedAt = Date()
+        guard let found = await readVIN(elm, Diagnostics(elm: elm)), self.elm === elm, vin == nil else { return }
+        let sameMake = prefs.model.make == found.make
+        vin = found
+        prefs.vin = found.text
+        if prefs.autoDetect, !sameMake, found.make != nil {
+            prefs.modelId = Vehicles.guess(vin: found, egmp: true, cells: nil).id
+            prefs.packKWh = nil
+        }
+    }
 
     /// The adapter's voltage reading, taken while the car is silent: a jump means something has switched on.
     func notePortVolts(_ volts: Double) {
@@ -392,8 +414,9 @@ final class OBDService {
             guard self.elm === elm else { return }
         }
         let storedVIN = prefs.vin
-        // A car that gives no (valid) VIN doesn't keep the last car's VIN and year.
-        prefs.vin = vin?.text
+        // Another kind of car that gives no (valid) VIN doesn't keep the last one's VIN and year.
+        prefs.vin = VIN.carried(read: vin, stored: storedVIN, egmp: answersEGMP)
+        vinTries = 0
         if prefs.autoDetect {
             let current = prefs.model
             let detected: Platform = answersEGMP ? .egmp : .generic

@@ -177,6 +177,20 @@ final class TwelveVoltStore {
 
     func history(car: String) -> [TwelveVoltSnapshot] { snapshots.filter { $0.car == car } }
 
+    /// Brings back entries saved while this car's VIN hadn't been read.
+    func reunite(vin: String) {
+        guard let joined = TwelveVoltSnapshot.reuniting(snapshots, vin: vin) else { return }
+        snapshots = joined
+        save()
+    }
+
+    /// Gives this connection's entries to the car it turned out to be.
+    func refile(_ ids: Set<UUID>, to car: String) {
+        guard snapshots.contains(where: { ids.contains($0.id) && $0.car != car }) else { return }
+        snapshots = TwelveVoltSnapshot.refiling(snapshots, ids, to: car)
+        save()
+    }
+
     /// Replaces this visit's snapshot, or adds it.
     func upsert(_ snapshot: TwelveVoltSnapshot) {
         snapshots = TwelveVoltSnapshot.adding(snapshot, to: snapshots)

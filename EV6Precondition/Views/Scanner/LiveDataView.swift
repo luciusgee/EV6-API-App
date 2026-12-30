@@ -150,7 +150,22 @@ struct SensorChart: View {
                     AxisValueLabel(format: .dateTime.minute().second())
                 }
             }
-            .chartYScale(domain: .automatic(includesZero: sensor.range.lowerBound <= 0))
+            .modifier(ValueAxis(sensor: sensor, values: marks.map(\.value)))
+        }
+    }
+}
+
+/// 12 V sensors get an axis that doesn't blow the last digit up into a dip; the rest scale to fit.
+private struct ValueAxis: ViewModifier {
+    let sensor: Sensor
+    let values: [Double]
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if sensor.group == .twelveVolt, sensor.unit == "V" {
+            content.chartYScale(domain: AxisRange.around(values))
+        } else {
+            content.chartYScale(domain: .automatic(includesZero: sensor.range.lowerBound <= 0))
         }
     }
 }

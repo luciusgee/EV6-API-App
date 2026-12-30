@@ -101,6 +101,16 @@ public struct VIN: Equatable, Sendable {
     public var make: String?
     public var year: Int?
 
+    /// Which VIN to go by after connecting. A car whose modules didn't give theirs this time (just after its
+    /// battery was changed, say) is still taken to be the last one, if it answers as the same kind of car:
+    /// forgetting it would file everything read under a different car.
+    public static func carried(read: VIN?, stored: String?, egmp: Bool) -> String? {
+        if let read { return read.text }
+        guard egmp, let stored, let make = VIN(stored)?.make,
+              Vehicles.all.contains(where: { $0.platform == .egmp && $0.make == make }) else { return nil }
+        return stored
+    }
+
     /// "KNA••••••••••2345": enough to recognise the car, not to look it up.
     public static func masked(_ text: String) -> String {
         guard text.count > 7 else { return String(repeating: "•", count: text.count) }

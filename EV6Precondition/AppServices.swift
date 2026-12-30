@@ -28,6 +28,7 @@ final class AppServices {
         await runs.load()
         await charges.load()
         await TwelveVoltStore.shared.load()
+        if let vin = prefs.vin { TwelveVoltStore.shared.reunite(vin: vin) }
         // A charge left unfinished last time: saved to the history now if it's over 3 h old
         // (OBDService.chargeGap), else kept waiting and carried on once the car answers.
         obd.recoverCharge(resume: false)

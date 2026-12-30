@@ -425,7 +425,7 @@ struct TwelveVoltTrend: View {
                 ForEach(port) { line($0) }
             }
             .chartForegroundStyleScale(["Battery": Color.green, "OBD port": Color.cyan])
-            .chartYScale(domain: .automatic(includesZero: false))
+            .chartYScale(domain: AxisRange.around((battery + port).map(\.value)))
             .chartYAxisLabel("V")
             .frame(height: 150)
             if current.count > 2 {
@@ -451,19 +451,20 @@ struct TwelveVoltTrend: View {
 struct TwelveVoltHistory: View {
     let history: [TwelveVoltSnapshot]
     var rows = 8
+    var showsChart = true
 
     private var off: [TwelveVoltSnapshot] { history.filter { $0.power.isOff && $0.volts != nil } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if off.count >= 2 {
+            if showsChart, off.count >= 2 {
                 Chart(off) { s in
                     LineMark(x: .value("Date", s.date), y: .value("Volts", s.volts ?? 0))
                         .foregroundStyle(Color.gray.opacity(0.5))
                     PointMark(x: .value("Date", s.date), y: .value("Volts", s.volts ?? 0))
                         .foregroundStyle(s.isLowAtRest ? Color.orange : Color.green)
                 }
-                .chartYScale(domain: .automatic(includesZero: false))
+                .chartYScale(domain: AxisRange.around(off.compactMap(\.volts)))
                 .chartYAxisLabel("V with the car off")
                 .frame(height: 120)
             }
@@ -473,11 +474,15 @@ struct TwelveVoltHistory: View {
                         Text(when(s)).font(.subheadline)
                         Text(detail(s)).font(.caption).foregroundStyle(.secondary)
                     }
-                    Spacer()
+                    // Wraps onto as many lines as it needs, in the PDF too, where there's no scrolling to find room.
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     VStack(alignment: .trailing, spacing: 1) {
                         Text(volts(s.volts)).font(.subheadline.weight(.semibold)).monospacedDigit()
-                        Text(s.verdict.short).font(.caption).foregroundStyle(s.verdict.color)
+                        Text(s.verdict.short).font(.caption).foregroundStyle(s.verdict.color).multilineTextAlignment(.trailing)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 110, alignment: .trailing)
                 }
                 .accessibilityElement(children: .combine)
             }
@@ -498,6 +503,7 @@ struct TwelveVoltHistory: View {
         if let a = s.batteryAmps { parts.append(amps(a, signed: true)) }
         if let soc = s.socPercent { parts.append(String(format: "%.0f%%", soc)) }
         if let low = s.startLowestVolts { parts.append(String(format: "start-up low %.1f V", low)) }
+        if s.vinUnread == true { parts.append("VIN not read at the time") }
         return parts.joined(separator: " · ")
     }
 }
@@ -577,7 +583,7 @@ struct StartUpChart: View {
         }
         .chartXAxisLabel("seconds")
         .chartYAxisLabel("V at the OBD port")
-        .chartYScale(domain: .automatic(includesZero: false))
+        .chartYScale(domain: AxisRange.around(test.points.map(\.volts)))
         .frame(height: 140)
     }
 }

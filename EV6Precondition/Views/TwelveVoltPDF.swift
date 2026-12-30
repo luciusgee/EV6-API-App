@@ -25,7 +25,16 @@ enum TwelveVoltPDF {
                 Text(StartUpTest.samplingNote).font(.caption).foregroundStyle(.secondary)
             }))
         }
-        if !history.isEmpty { details.append(AnyView(Card("History") { TwelveVoltHistory(history: history, rows: 14) })) }
+        // In cards short enough to move to the next page whole, newest first.
+        let shown = Array(history.suffix(21))
+        for (n, end) in stride(from: shown.count, to: 0, by: -7).enumerated() {
+            let part = Array(shown[max(0, end - 7)..<end])
+            if n == 0 { details.append(AnyView(Card("History") { TwelveVoltHistory(history: part, rows: 7, showsChart: false) })) }
+            else { details.append(AnyView(Card("History (continued)") { TwelveVoltHistory(history: part, rows: 7, showsChart: false) })) }
+        }
+        if history.filter({ $0.power.isOff && $0.volts != nil }).count >= 2 {
+            details.append(AnyView(Card("Voltage with the car off") { TwelveVoltHistory(history: history, rows: 0) }))
+        }
         return ReportPDF.write(title: "12 V battery report", fileName: "12 V report", car: car, date: sample?.at ?? Date(), caveat: caveat, sections: [first, details], demo: demo)
     }
 }

@@ -194,6 +194,56 @@ final class RealCarTests: XCTestCase {
         XCTAssertEqual(log.entry(power: .ready, verdict: .notCharging, at: t0.addingTimeInterval(120))?.id, bad?.id)
     }
 
+    // MARK: History after the 12 V battery was changed
+
+    private static let ev6 = "KNAC381AFN5012345"
+
+    /// 9:20 am: the VIN wasn't read just after the new battery went in, and the entry went under "EV6".
+    func testEntriesFiledWithoutTheVINComeBack() throws {
+        func entry(_ minutes: Double, _ car: String) -> TwelveVoltSnapshot {
+            TwelveVoltSnapshot(date: t0.addingTimeInterval(minutes * 60), car: car, sample: charging(t0, .ready), rested: nil, verdict: .chargingNormally)
+        }
+        let list = [entry(0, Self.ev6), entry(48, "kia.ev6"), entry(50, "generic"), entry(69, Self.ev6)]
+        let joined = try XCTUnwrap(TwelveVoltSnapshot.reuniting(list, vin: Self.ev6))
+        XCTAssertEqual(joined.map(\.car), Array(repeating: Self.ev6, count: 4))
+        XCTAssertEqual(joined.map(\.id), list.map(\.id), "nothing lost, nothing doubled")
+        XCTAssertEqual(joined.map { $0.vinUnread == true }, [false, true, true, false])
+        XCTAssertNil(TwelveVoltSnapshot.reuniting(joined, vin: Self.ev6), "once is enough")
+        // Two of the same make: it could be either's.
+        XCTAssertNil(TwelveVoltSnapshot.reuniting(list + [entry(80, "KNAC381AFP5099999")], vin: Self.ev6))
+        // Someone else's car, or a petrol car's plain voltage, isn't taken.
+        XCTAssertNil(TwelveVoltSnapshot.reuniting([entry(0, "hyundai.ioniq5")], vin: Self.ev6))
+        let plain = TwelveVoltSnapshot(date: t0, car: "generic", sample: port(12.6, checked: true)[0], rested: nil, verdict: .restingNormal)
+        XCTAssertNil(TwelveVoltSnapshot.reuniting([plain], vin: Self.ev6))
+    }
+
+    func testAnUnreadVINIsStillTheSameCar() {
+        XCTAssertEqual(VIN.carried(read: nil, stored: Self.ev6, egmp: true), Self.ev6)
+        XCTAssertNil(VIN.carried(read: nil, stored: Self.ev6, egmp: false), "a different kind of car")
+        XCTAssertNil(VIN.carried(read: nil, stored: "WVWZZZ1KZAW000001", egmp: true))
+        XCTAssertNil(VIN.carried(read: nil, stored: nil, egmp: true))
+        XCTAssertEqual(VIN.carried(read: VIN("KNAC381AFP5099999"), stored: Self.ev6, egmp: true), "KNAC381AFP5099999", "what the car says wins")
+    }
+
+    func testEntriesFollowTheCarTheyTurnOutToBe() {
+        let a = TwelveVoltSnapshot(date: t0, car: Self.ev6, sample: charging(t0, .ready), rested: nil, verdict: .chargingNormally)
+        let b = TwelveVoltSnapshot(date: t0, car: Self.ev6, sample: charging(t0, .ready), rested: nil, verdict: .chargingNormally)
+        XCTAssertEqual(TwelveVoltSnapshot.refiling([a, b], [b.id], to: "KNAC381AFP5099999").map(\.car), [Self.ev6, "KNAC381AFP5099999"])
+    }
+
+    // MARK: Graph range
+
+    func testNoiseIsntDrawnAsADip() {
+        let r = AxisRange.around([14.301, 14.303, 14.302])
+        XCTAssertEqual(r.upperBound - r.lowerBound, 0.5, accuracy: 0.0001)
+        XCTAssertTrue(r.contains(14.301) && r.contains(14.303))
+        let wide = AxisRange.around([11.2, 14.4])
+        XCTAssertGreaterThan(wide.upperBound, 14.4)
+        XCTAssertLessThan(wide.lowerBound, 11.2)
+        XCTAssertEqual(AxisRange.around([]), 0...0.5)
+        XCTAssertEqual(AxisRange.around([12.6]).lowerBound, 12.35, accuracy: 0.0001)
+    }
+
     // MARK: What the screen reads
 
     /// The main battery's voltage went missing when READY stopped using it.

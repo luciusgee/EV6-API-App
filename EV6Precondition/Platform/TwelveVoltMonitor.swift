@@ -94,7 +94,15 @@ final class TwelveVoltMonitor {
     private static func remember(_ date: Date?, _ key: String, _ car: String) {
         var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
         all[car] = date
+        // Not to come back from under the model's name once it's been changed here.
+        if car != Preferences.shared.modelId { all[Preferences.shared.modelId] = nil }
         UserDefaults.standard.set(all, forKey: key)
+    }
+
+    /// This car's own, else one kept under its model while its VIN hadn't been read.
+    private static func recall(_ key: String, _ car: String) -> Date? {
+        let all = UserDefaults.standard.dictionary(forKey: key)
+        return (all?[car] ?? all?[Preferences.shared.modelId]) as? Date
     }
 
     private func loadMarks() {
@@ -108,10 +116,10 @@ final class TwelveVoltMonitor {
             failedStart = nil
             return
         }
-        let saved = UserDefaults.standard.dictionary(forKey: Self.chargedKey)?[car] as? Date
+        let saved = Self.recall(Self.chargedKey, car)
         // Charges recorded on the Charging screen count too.
         chargedAt = [saved, ChargeStore.shared.sessions.last?.updated].compactMap { $0 }.max()
-        failedStart = UserDefaults.standard.dictionary(forKey: Self.failedKey)?[car] as? Date
+        failedStart = Self.recall(Self.failedKey, car)
     }
 
     /// Notes the 12 V battery being charged now, whatever is doing it.
@@ -207,8 +215,12 @@ final class TwelveVoltMonitor {
     /// One reading. Leaves the adapter alone while a run is being timed or the start-up test has it.
     private func tick() async {
         if session !== obd.elm { newSession(obd.elm) }
-        // The car says who it is a moment after connecting.
-        if marksCar != car { loadMarks() }
+        // The car says who it is a moment after connecting, or later if it missed the question.
+        if marksCar != car {
+            loadMarks()
+            if !sessionIsDemo { store.refile(visits.all, to: car) }
+        }
+        if !sessionIsDemo, let vin = obd.vin?.text { store.reunite(vin: vin) }
         defer { expire() }
         guard let elm = obd.elm, obd.run == nil, startTest == nil || testLoop == nil else { return }
         let state = obd.carState

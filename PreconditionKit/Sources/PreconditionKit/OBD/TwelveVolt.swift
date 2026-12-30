@@ -188,6 +188,20 @@ public struct TwelveVoltSample: Equatable, Sendable {
         + ICCU.sensors(ICCU.ldc).map(\.id) + ["bms12Volts", "vcu12Volts"]
 }
 
+/// The range of a graph's axis: never so narrow that the last digit of a reading looks like a dip.
+public enum AxisRange {
+    /// The least a voltage graph spans, V.
+    public static let volts = 0.5
+
+    /// Around `values`, a little beyond each end, and at least `span` wide.
+    public static func around(_ values: [Double], atLeast span: Double = volts) -> ClosedRange<Double> {
+        guard let low = values.min(), let high = values.max() else { return 0...span }
+        let width = max((high - low) * 1.1, span)
+        let middle = (low + high) / 2
+        return (middle - width / 2)...(middle + width / 2)
+    }
+}
+
 /// Cutting readings at their gaps.
 public enum Gaps {
     public static func split(_ points: [(Date, Double?)], longest: Double = TwelveVoltLimits.maximumGap) -> [[(at: Date, value: Double)]] {
@@ -214,6 +228,8 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
     public var since: Date?
     /// The car's VIN, or its model when it gave none.
     public var car: String
+    /// The car didn't give its VIN at the time, so whose this is was worked out later.
+    public var vinUnread: Bool?
     public var power: CarPower
     /// Off, and not charging, long enough for the voltage to mean something; nil when that isn't known.
     public var rested: Bool?
@@ -255,6 +271,38 @@ public struct TwelveVoltSnapshot: Codable, Equatable, Sendable, Identifiable {
 
     /// Kept for each car.
     public static let limitPerCar = 120
+
+    /// Entries saved while the VIN hadn't been read are filed under the car's model, where its history
+    /// can't see them. Gives them back to `vin`, unless more than one car of that make is known and they
+    /// could be either's. Nil when there's nothing to move.
+    public static func reuniting(_ list: [TwelveVoltSnapshot], vin: String) -> [TwelveVoltSnapshot]? {
+        guard let make = VIN(vin)?.make else { return nil }
+        let known = Set(list.map(\.car).filter { VIN($0)?.make == make }).union([vin])
+        guard known.count == 1 else { return nil }
+        let models = Set(Vehicles.all.filter { $0.platform == .egmp && $0.make == make }.map(\.id))
+        func isStray(_ s: TwelveVoltSnapshot) -> Bool {
+            // Filed as "any other car", but with figures only an E-GMP car's ICCU gives.
+            models.contains(s.car) || (s.car == Vehicles.generic.id && (s.ldcVolts != nil || s.socPercent != nil))
+        }
+        guard list.contains(where: isStray) else { return nil }
+        return list.map { s in
+            guard isStray(s) else { return s }
+            var s = s
+            s.car = vin
+            s.vinUnread = true
+            return s
+        }
+    }
+
+    /// `list` with these entries given to another car: the one it turned out to be.
+    public static func refiling(_ list: [TwelveVoltSnapshot], _ ids: Set<UUID>, to car: String) -> [TwelveVoltSnapshot] {
+        list.map { s in
+            guard ids.contains(s.id) else { return s }
+            var s = s
+            s.car = car
+            return s
+        }
+    }
 
     /// `list` with `snapshot` replacing the one with its id, or added, in date order; the car's oldest go
     /// past `limitPerCar`.

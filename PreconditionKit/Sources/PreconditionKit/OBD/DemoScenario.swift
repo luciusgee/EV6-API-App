@@ -2,7 +2,7 @@ import Foundation
 
 /// Simulated 12 V situations, to see every verdict without a car.
 public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
-    case healthy, driving, toppedUp, weakBattery, lowAwake, justCharged, notCharging, asleepFlat, newer
+    case healthy, driving, toppedUp, weakBattery, lowAwake, justCharged, newBattery, pluggedIn, pluggedInSilent, notCharging, asleepFlat, newer
 
     public var id: String { rawValue }
 
@@ -11,9 +11,12 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
         case .healthy: return "Healthy and charging"
         case .driving: return "Driving"
         case .toppedUp: return "Topped up, charging paused"
-        case .weakBattery: return "Weak battery, asleep"
-        case .lowAwake: return "Low, but still awake"
-        case .justCharged: return "Good, but just charged"
+        case .weakBattery: return "Low at rest again and again"
+        case .lowAwake: return "Off, still awake"
+        case .justCharged: return "Just charged"
+        case .newBattery: return "Battery just replaced"
+        case .pluggedIn: return "Plugged in, topping up"
+        case .pluggedInSilent: return "Plugged in, ICCU silent"
         case .notCharging: return "READY but not charging"
         case .asleepFlat: return "Asleep with a flat 12 V"
         case .newer: return "2025-on car"
@@ -23,11 +26,12 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
     /// The verdict the app should reach.
     public var expected: TwelveVoltAnalysis.Verdict {
         switch self {
-        case .healthy, .driving, .newer: return .chargingNormally
+        case .healthy, .driving, .newer, .newBattery, .pluggedIn: return .chargingNormally
         case .toppedUp: return .toppedUp
         case .weakBattery: return .suspect
-        case .lowAwake: return .lowNotRested
+        case .lowAwake: return .awake
         case .justCharged: return .recentlyCharging
+        case .pluggedInSilent: return .cantTell
         case .notCharging: return .notCharging
         case .asleepFlat: return .flat
         }
@@ -56,7 +60,7 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
             car.aux.ldcAmps = 0
         case .weakBattery:
             car.asleep = true
-            car.aux.restingVolts = 12.1
+            car.aux.restingVolts = 12.0
             car.aux.startDip = 2.1
             car.aux.socPercent = 58
             car.aux.batteryAmps = 24
@@ -69,6 +73,16 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
         case .justCharged:
             car.asleep = true
             car.aux.restingVolts = 12.9
+        case .newBattery:
+            // As on a real EV6 just after a new battery: no charge %, and a lower output.
+            car.aux.socPercent = 255
+            car.aux.ldcVolts = 13.6
+            car.aux.batteryVolts = 13.5
+        case .pluggedIn:
+            car.pluggedIn = true
+        case .pluggedInSilent:
+            car.pluggedIn = true
+            car.modules.remove(ICCU.header)
         case .notCharging:
             car.aux.ldcTempC = 19
             car.aux.ldcVolts = 11.865
@@ -109,11 +123,22 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
     /// How long since the simulated car's 12 V battery was charging.
     public var chargedAgo: Double? { self == .justCharged ? 3600 : nil }
 
+    /// The simulated car's other records.
+    public func log(now: Date, car: String) -> TwelveVoltLog {
+        var log = TwelveVoltLog()
+        guard self == .newBattery else { return log }
+        log.batteries = [FittedBattery(car: car, date: now.addingTimeInterval(-3600), make: "Demo", model: "AGM 60")]
+        log.loadTests = [LoadTest(car: car, date: now.addingTimeInterval(-3900), volts: 12.6, measuredCCA: 455, ratedCCA: 540, healthPercent: 84, milliohms: 5.9, verdict: .good)]
+        return log
+    }
+
     /// Earlier visits, for verdicts that need them. Only ever shown in the demo, never saved.
     public func history(now: Date, car: String) -> [TwelveVoltSnapshot] {
         guard self == .weakBattery else { return [] }
         func visit(_ daysAgo: Double, _ sample: TwelveVoltSample, _ verdict: TwelveVoltAnalysis.Verdict) -> TwelveVoltSnapshot {
-            TwelveVoltSnapshot(date: now.addingTimeInterval(-daysAgo * 86400), car: car, sample: sample, rested: sample.power.isOff, verdict: verdict)
+            var s = TwelveVoltSnapshot(date: now.addingTimeInterval(-daysAgo * 86400), car: car, sample: sample, rested: sample.power.isOff, verdict: verdict)
+            if s.power.isOff { s.restedVolts = s.volts }
+            return s
         }
         var charging = ICCU.Reading()
         charging.batteryVolts = 14.6
@@ -122,7 +147,7 @@ public enum DemoScenario: String, CaseIterable, Identifiable, Sendable {
         charging.ldcVolts = 14.8
         charging.ldcAmps = 33
         return [
-            visit(9, TwelveVoltSample(at: now, power: .asleep, portVolts: 12.2, portCalibrated: true), .low),
+            visit(9, TwelveVoltSample(at: now, power: .asleep, portVolts: 12.1, portCalibrated: true), .low),
             visit(8.9, TwelveVoltSample(at: now, power: .ready, iccu: charging), .chargingNormally),
             visit(4, TwelveVoltSample(at: now, power: .asleep, portVolts: 12.1, portCalibrated: true), .low),
         ]

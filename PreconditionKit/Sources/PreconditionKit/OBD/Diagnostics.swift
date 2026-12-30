@@ -188,7 +188,7 @@ public struct TroubleCode: Identifiable, Hashable, Codable, Sendable {
         "U0184": "Lost communication with the radio",
         "U0293": "Lost communication with the hybrid/EV powertrain module",
         "U1111": "Network message timeout",
-        "U3003": "Battery voltage out of range (often a weak 12 V battery)",
+        "U3003": "12 V battery voltage out of range",
     ]
 }
 

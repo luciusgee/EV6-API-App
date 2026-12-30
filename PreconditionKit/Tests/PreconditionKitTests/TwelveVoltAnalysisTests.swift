@@ -127,12 +127,20 @@ final class TwelveVoltAnalysisTests: XCTestCase {
 
     func testRestingVoltages() {
         func off(_ v: Double, for t: Double? = 5 * 3600) -> TwelveVoltAnalysis { judge(run(10, .asleep, { _ in nil }, port: v), offFor: t) }
-        XCTAssertEqual(off(11.9).verdict, .flat)
-        XCTAssertEqual(off(12.0).verdict, .low)
-        XCTAssertEqual(off(12.4).verdict, .low)
+        XCTAssertEqual(off(11.7).verdict, .flat)
+        XCTAssertEqual(off(11.8).verdict, .low)
+        XCTAssertEqual(off(12.1).verdict, .low)
+        XCTAssertEqual(off(12.2).verdict, .restingNormal)
         XCTAssertEqual(off(12.6).verdict, .restingNormal)
         XCTAssertTrue(off(12.6).reasons.contains { $0.contains("OBD port") })
-        XCTAssertFalse(off(12.6).notChecked.contains { $0.contains("rested") })
+        XCTAssertFalse(off(12.6).notChecked.contains { $0.contains("A rested voltage") })
+        XCTAssertEqual(off(12.1, for: 600).verdict, .notRested)
+        XCTAssertEqual(off(11.0, for: nil).verdict, .notRested)
+        for v in [11.4, 12.0, 12.1] {
+            let a = off(v)
+            XCTAssertTrue(a.title.contains("ow charge"))
+            XCTAssertTrue(a.summary.contains("something draining it") && a.summary.contains("not being charged"), "every cause, not just the battery")
+        }
         XCTAssertTrue(off(12.6, for: 600).notChecked.contains { $0.contains("rested") })
         XCTAssertTrue(off(12.6, for: nil).notChecked.contains { $0.contains("rested") })
     }
@@ -140,19 +148,21 @@ final class TwelveVoltAnalysisTests: XCTestCase {
     // MARK: Suspect
 
     private func visit(_ daysAgo: Double, _ power: CarPower, _ volts: Double, rested: Bool? = true, _ verdict: Verdict) -> TwelveVoltSnapshot {
-        TwelveVoltSnapshot(date: t0.addingTimeInterval(-daysAgo * 86400), car: "x", sample: TwelveVoltSample(at: t0, power: power, portVolts: volts, portCalibrated: true), rested: rested, verdict: verdict)
+        var s = TwelveVoltSnapshot(date: t0.addingTimeInterval(-daysAgo * 86400), car: "x", sample: TwelveVoltSample(at: t0, power: power, portVolts: volts, portCalibrated: true), rested: rested, verdict: verdict)
+        if power == .asleep, rested == true { s.restedVolts = volts }
+        return s
     }
 
     func testSuspectNeedsRepeatedLowsDespiteCharging() {
         let charging = run(20, .ready, { _ in self.reading() })
-        let lows = [visit(6, .asleep, 12.2, .low), visit(3, .asleep, 12.1, .low)]
+        let lows = [visit(9, .asleep, 12.0, .low), visit(6, .asleep, 12.1, .low), visit(3, .asleep, 12.1, .low)]
         XCTAssertEqual(judge(charging, history: lows).verdict, .suspect)
-        XCTAssertEqual(judge(charging, history: [lows[0]]).verdict, .chargingNormally, "once isn't repeated")
-        XCTAssertEqual(judge(charging, history: [visit(3.05, .asleep, 12.2, .low), lows[1]]).verdict, .chargingNormally, "the same visit")
-        XCTAssertEqual(judge(charging, history: lows.map { var s = $0; s.rested = nil; return s }).verdict, .chargingNormally, "not known to be rested")
-        XCTAssertEqual(judge(charging, history: [visit(90, .asleep, 12.2, .low), visit(80, .asleep, 12.1, .low)]).verdict, .chargingNormally, "too long ago")
+        XCTAssertEqual(judge(charging, history: Array(lows.prefix(2))).verdict, .chargingNormally, "twice isn't enough")
+        XCTAssertEqual(judge(charging, history: [visit(3.5, .asleep, 12.1, .low), visit(3.05, .asleep, 12.1, .low), lows[2]]).verdict, .chargingNormally, "the same day")
+        XCTAssertEqual(judge(charging, history: lows.map { var s = $0; s.restedVolts = nil; return s }).verdict, .chargingNormally, "not known to be rested")
+        XCTAssertEqual(judge(charging, history: [visit(90, .asleep, 12.1, .low), visit(85, .asleep, 12.1, .low), visit(80, .asleep, 12.1, .low)]).verdict, .chargingNormally, "too long ago")
         // Never seen charging: the charger could be the cause.
-        let off = judge(run(10, .asleep, { _ in nil }, port: 12.2), offFor: 5 * 3600, history: lows)
+        let off = judge(run(10, .asleep, { _ in nil }, port: 12.1), offFor: 5 * 3600, history: lows)
         XCTAssertEqual(off.verdict, .low)
         XCTAssertTrue(off.notChecked.contains { $0.contains("the charger could be the cause") })
         // Draining now, not yet for a minute: that's what to show, not the battery's past.
@@ -164,10 +174,16 @@ final class TwelveVoltAnalysisTests: XCTestCase {
         XCTAssertEqual(judge(idle, history: lows + [visit(1, .ready, 14.5, .chargingNormally)]).verdict, .notCharging)
     }
 
-    func testDeepDropIsSuspect() {
+    func testAStartUpDipIsComparedNotJudged() {
         let charging = run(20, .ready, { _ in self.reading() })
-        XCTAssertEqual(judge(charging, startLowest: 10.1).verdict, .suspect)
-        XCTAssertEqual(judge(charging, startLowest: 11.2).verdict, .chargingNormally)
+        XCTAssertEqual(judge(charging, startLowest: 10.1).verdict, .chargingNormally)
+        XCTAssertTrue(judge(charging, startLowest: 10.1).reasons.contains { $0.contains("No comparison yet") })
+        let past = (1...3).map { i -> TwelveVoltSnapshot in var s = visit(Double(i), .asleep, 12.2, .notRested); s.startLowestVolts = 11.8; return s }
+        XCTAssertTrue(judge(charging, history: past, startLowest: 11.8).reasons.contains { $0.contains("About usual for this car") })
+        let low = judge(charging, history: past, startLowest: 11.3)
+        XCTAssertTrue(low.reasons.contains { $0.contains("Lower than usual") })
+        XCTAssertEqual(low.verdict, .chargingNormally)
+        XCTAssertEqual(StartUpComparison.of(11.8, history: past.map { var s = $0; s.portCalibrated = nil; return s }), .tooFew(0))
     }
 
     func testCodesAreEvidenceNotAVerdict() {
@@ -264,7 +280,7 @@ final class TwelveVoltAnalysisTests: XCTestCase {
             }
             let a = TwelveVoltAnalysis(samples: samples, now: clock.now(), offFor: scenario.offFor, chargedAgo: scenario.chargedAgo, codes: [], history: scenario.history(now: t0, car: "demo"))
             XCTAssertEqual(a.verdict, scenario.expected, "\(scenario): \(a)")
-            XCTAssertEqual(availability, scenario == .newer ? .available(ICCU.ldc2025) : samples[0].power == .asleep || scenario == .lowAwake ? .asleep : .available(ICCU.ldc))
+            XCTAssertEqual(availability, scenario == .newer ? .available(ICCU.ldc2025) : samples[0].power == .asleep || [.lowAwake, .pluggedInSilent].contains(scenario) ? .asleep : .available(ICCU.ldc))
         }
     }
 
@@ -297,7 +313,7 @@ final class TwelveVoltAnalysisTests: XCTestCase {
 
     func testStartUpWarnsAboutAWeakBatteryButKeepsRecording() {
         var test = StartUpTest()
-        for i in 0...10 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 11.6) }
+        for i in 0...10 { test.add(at: t0.addingTimeInterval(Double(i)), volts: 11.4) }
         XCTAssertTrue(test.isWeak)
         XCTAssertEqual(test.phase, .waiting)
         test.add(at: t0.addingTimeInterval(11), volts: 10.2)

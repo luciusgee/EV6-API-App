@@ -111,7 +111,7 @@ final class ScannerTests: XCTestCase {
         let gateway = ECU.named(0x770)
         let codes = try await diag.troubleCodes(gateway)
         XCTAssertEqual(codes.map(\.displayCode), ["U3003-16"])
-        XCTAssertEqual(codes.first?.meaning, "Battery voltage out of range (often a weak 12 V battery)")
+        XCTAssertEqual(codes.first?.meaning, "12 V battery voltage out of range")
         XCTAssertEqual(codes.first?.stateText, "stored")
         XCTAssertEqual(codes.first?.system, "Network")
         let brakes = try await diag.troubleCodes(ECU.named(0x7D1))
